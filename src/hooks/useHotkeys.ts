@@ -165,8 +165,8 @@ export function useHotkeys(handlers: {
         store.setViewMode('orbit');
         return;
       }
-      if (key === 'p' && project.projection === 'equirectangular') {
-        store.setViewMode('panorama');
+      if (key === 'p') {
+        store.toggle360();
         return;
       }
       if (e.key === ' ') {

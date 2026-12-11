@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { motion } from 'motion/react';
-import { Aperture, Maximize2, MoreHorizontal, Square, ZoomIn, ZoomOut } from 'lucide-react';
+import { Aperture, Globe, Maximize2, MoreHorizontal, Square, ZoomIn, ZoomOut } from 'lucide-react';
 import { useStudioStore } from '../state/store';
 import { getStageController } from '../three/Stage';
 import { ScrubField } from './ScrubField';
@@ -30,6 +30,7 @@ export function CameraDock() {
   const recordingElapsedSec = useStudioStore((s) => s.recordingElapsedSec);
   const recordingLabel = useStudioStore((s) => s.recordingLabel);
   const triggerCameraReset = useStudioStore((s) => s.triggerCameraReset);
+  const toggle360 = useStudioStore((s) => s.toggle360);
 
   const [moreOpen, setMoreOpen] = useState(false);
   const moreRef = useRef<HTMLDivElement>(null);
@@ -49,12 +50,14 @@ export function CameraDock() {
   if (!project || presentMode) return null;
 
   const isPano = project.projection === 'equirectangular';
+  const is360Active = isPano && viewMode === 'panorama';
   const viewOptions: Array<{ id: ViewMode; label: string; keycap: string; disabled?: boolean }> = [
     { id: 'front', label: 'Front', keycap: 'F' },
     { id: 'exploded', label: 'Exploded', keycap: 'E' },
     { id: 'orbit', label: 'Orbit', keycap: 'O' },
-    { id: 'panorama', label: '360°', keycap: 'P', disabled: !isPano },
   ];
+
+
 
   const handleRecordClick = () => {
     if (recording) {
@@ -120,8 +123,6 @@ export function CameraDock() {
                   onClick={() => setViewMode(opt.id)}
                   title={`${opt.label} view (${opt.keycap})`}
                   className={`relative flex h-8 sm:h-9 items-center gap-1.5 rounded-full px-2.5 sm:px-3 text-[12px] sm:text-[12.5px] font-medium whitespace-nowrap transition-colors ${
-                    opt.id === 'panorama' && opt.disabled ? 'hidden sm:flex' : ''
-                  } ${
                     opt.disabled
                       ? 'opacity-30 cursor-not-allowed'
                       : active
@@ -129,7 +130,7 @@ export function CameraDock() {
                         : 'text-[var(--text-2)] hover:text-[var(--text)]'
                   }`}
                 >
-                  {active && (
+                  {active && !is360Active && (
                     <motion.span
                       layoutId="camera-dock-view-pill"
                       transition={{ type: 'spring', stiffness: 420, damping: 34 }}
@@ -145,6 +146,35 @@ export function CameraDock() {
               );
             })}
           </div>
+
+          {/* One-click 360° toggle, always visible */}
+          <button
+            type="button"
+            onClick={() => toggle360()}
+            aria-pressed={is360Active}
+            title={
+              is360Active
+                ? 'Exit 360° and go back to the flat layer stack (P)'
+                : 'View in 360°: wrap the image around you and look around (P)'
+            }
+            style={
+              is360Active
+                ? {
+                    background: 'linear-gradient(135deg, #6F8CFF 0%, #B07BFF 100%)',
+                    color: '#FFFFFF',
+                    borderColor: 'transparent',
+                    boxShadow: '0 0 18px rgba(140, 130, 255, 0.55)',
+                  }
+                : { borderColor: 'rgba(140, 150, 255, 0.75)', color: 'var(--text)' }
+            }
+            className="frost-interactive flex h-8 sm:h-9 shrink-0 items-center gap-1.5 rounded-full border-[1.5px] px-2.5 sm:px-3 text-[12px] sm:text-[12.5px] font-semibold whitespace-nowrap"
+          >
+            <Globe className="h-4 w-4" strokeWidth={1.8} />
+            <span>360°</span>
+            <span className="hidden sm:inline">
+              <Keycap subtle={!is360Active}>P</Keycap>
+            </span>
+          </button>
 
           {/* Spread & Parallax liquid capsule ScrubFields */}
           <div className="hidden items-center gap-1.5 md:flex">

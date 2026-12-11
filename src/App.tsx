@@ -194,10 +194,10 @@ export default function App() {
 
   const hintText =
     viewMode === 'exploded' || viewMode === 'orbit'
-      ? 'Drag to orbit · Scroll to zoom · Right-drag to pan · Double-click to reset'
+      ? 'Drag to orbit · Drag the selected layer to move it · Scroll to zoom · Right-drag to pan'
       : viewMode === 'panorama'
         ? 'Drag to look around · Scroll to zoom · Arrows / WASD'
-        : 'Drag to tilt · Scroll to zoom · Right-drag to pan · Move mouse for 2.5D · C to compare';
+        : 'Drag to tilt · Click a layer, then drag it to move · Scroll to zoom · P for 360° · C to compare';
 
   return (
     <ThemeProvider>

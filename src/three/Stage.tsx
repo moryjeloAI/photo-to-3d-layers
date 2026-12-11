@@ -10,10 +10,22 @@ import {
   computeStageViewportLayout,
   computeWorldZ,
 } from '../utils/frostMath';
-import { blendModeToUniformInt, createLayerShaderMaterial } from './layerMaterial';
+import { blendModeToUniformInt, createLayerShaderMaterial, createShadowMaterial } from './layerMaterial';
+import {
+  computeLightPosition,
+  resolveLighting,
+  roleLightWeight,
+  roleShadowWeight,
+} from './lighting';
 import { createContactShadowTexture, createRoundedCardOutline } from './outlines';
 import { useParallaxInput } from '../hooks/useParallaxInput';
-import type { Layer } from '../types/frost';
+import type { Layer, Project } from '../types/frost';
+
+interface LayerShadow {
+  mesh: THREE.Mesh;
+  material: THREE.ShaderMaterial;
+  caster: LayerVisual;
+}
 
 interface LayerVisual {
   layer: Layer;
@@ -23,6 +35,127 @@ interface LayerVisual {
   outline: ReturnType<typeof createRoundedCardOutline>;
   baseW: number;
   baseH: number;
+  /** Shadows cast onto this layer by layers in front of it. */
+  shadows: LayerShadow[];
+  /** Downsampled alpha used to tell whether a click landed on the layer's pixels. */
+  alphaMask?: { data: Uint8ClampedArray; w: number; h: number };
+}
+
+const lightScratch = new THREE.Vector3();
+const toGroupScratch = new THREE.Matrix4();
+
+/**
+ * Updates the key light, per-layer relighting and cast shadows from the current
+ * mesh transforms. Called every frame and before offline renders so lighting
+ * follows any layer that moves (offset, depth, spread, parallax).
+ */
+function applySceneLighting(
+  visuals: LayerVisual[],
+  layerGroup: THREE.Group,
+  proj: Project,
+  spread: number
+): { x: number; y: number; z: number } | null {
+  const isPano = proj.projection === 'equirectangular';
+  const light = resolveLighting(proj.optics);
+  const active = light.enabled && !isPano && visuals.length > 0;
+
+  if (!active) {
+    visuals.forEach((v) => {
+      v.material.uniforms.uLightAmount.value = 0;
+      v.material.uniforms.uRimStrength.value = 0;
+      v.shadows.forEach((s) => {
+        s.mesh.visible = false;
+      });
+    });
+    return null;
+  }
+
+  const cardH = 5.4;
+  const cardW = cardH * (proj.width / Math.max(1, proj.height));
+  const frontZ = computeWorldZ(1, spread);
+  const lp = computeLightPosition(light, cardW, cardH, frontZ);
+  lightScratch.set(lp.x, lp.y, lp.z);
+
+  layerGroup.updateMatrixWorld();
+  toGroupScratch.copy(layerGroup.matrixWorld).invert();
+
+  // Reference distance: light to the middle of the stack, so a layer at the
+  // center keeps its exposure and gets brighter or darker as it moves.
+  const attenRef = Math.sqrt(lp.x * lp.x + lp.y * lp.y + lp.z * lp.z);
+  const lightColor = new THREE.Color(light.color);
+
+  const backmostId = visuals.reduce<LayerVisual | null>(
+    (acc, v) => (v.layer.visible && (!acc || v.layer.depth < acc.layer.depth) ? v : acc),
+    null
+  )?.layer.id;
+
+  visuals.forEach((v) => {
+    const u = v.material.uniforms;
+    const isBackmost = v.layer.id === backmostId;
+    const weight = roleLightWeight(v.layer.role, isBackmost);
+    u.uToGroup.value.copy(toGroupScratch);
+    u.uLightPos.value.copy(lightScratch);
+    (u.uLightColor.value as THREE.Color).copy(lightColor);
+    u.uLightAmount.value = Math.min(1, light.intensity * 0.75) * weight;
+    u.uRimStrength.value = light.rim * weight * Math.min(1.5, light.intensity);
+    u.uAttenRef.value = attenRef;
+
+    v.shadows.forEach((s) => {
+      const c = s.caster;
+      const castWeight = roleShadowWeight(c.layer.role, c.layer.id === backmostId);
+      const strength =
+        light.shadowStrength * 2.2 * castWeight * c.layer.opacity * Math.min(1.4, 0.4 + light.intensity * 0.6);
+      const show =
+        v.layer.visible &&
+        c.layer.visible &&
+        strength > 0.002 &&
+        c.mesh.position.z > v.mesh.position.z + 0.0005;
+      s.mesh.visible = show;
+      if (!show) return;
+      s.mesh.renderOrder = v.mesh.renderOrder + 0.5;
+      const su = s.material.uniforms;
+      su.uToGroup.value.copy(toGroupScratch);
+      su.uLightPos.value.copy(lightScratch);
+      su.uCasterZ.value = c.mesh.position.z;
+      su.uCasterCenter.value.set(c.mesh.position.x, c.mesh.position.y);
+      su.uCasterSize.value.set(c.baseW * c.mesh.scale.x, c.baseH * c.mesh.scale.y);
+      su.uStrength.value = Math.min(0.95, strength);
+      su.uSoftness.value = light.shadowSoftness;
+      const img = c.texture.image as { naturalWidth?: number; width?: number } | null;
+      su.uCasterTexSize.value = Math.max(64, img?.naturalWidth || img?.width || 1024);
+    });
+  });
+
+  return lp;
+}
+
+function buildAlphaMask(img: HTMLImageElement): LayerVisual['alphaMask'] {
+  try {
+    const maxDim = 256;
+    const k = Math.min(1, maxDim / Math.max(img.naturalWidth, img.naturalHeight, 1));
+    const w = Math.max(1, Math.round(img.naturalWidth * k));
+    const h = Math.max(1, Math.round(img.naturalHeight * k));
+    const c = document.createElement('canvas');
+    c.width = w;
+    c.height = h;
+    const ctx = c.getContext('2d', { willReadFrequently: true });
+    if (!ctx) return undefined;
+    ctx.drawImage(img, 0, 0, w, h);
+    const rgba = ctx.getImageData(0, 0, w, h).data;
+    const data = new Uint8ClampedArray(w * h);
+    for (let i = 0; i < w * h; i++) data[i] = rgba[i * 4 + 3];
+    return { data, w, h };
+  } catch {
+    return undefined;
+  }
+}
+
+function alphaAtUv(v: LayerVisual, uv: THREE.Vector2): number {
+  const m = v.alphaMask;
+  if (!m) return 255;
+  const x = Math.min(m.w - 1, Math.max(0, Math.floor(uv.x * m.w)));
+  const y = Math.min(m.h - 1, Math.max(0, Math.floor((1 - uv.y) * m.h)));
+  return m.data[y * m.w + x];
 }
 
 export interface StageCaptureParams {
@@ -79,6 +212,9 @@ export function Stage({
   const cameraResetNonce = useStudioStore((s) => s.cameraResetNonce);
   const frameAllNonce = useStudioStore((s) => s.frameAllNonce);
   const processing = useStudioStore((s) => s.processing);
+  const activeTab = useStudioStore((s) => s.activeTab);
+  const updateOptics = useStudioStore((s) => s.updateOptics);
+  const updateLayer = useStudioStore((s) => s.updateLayer);
 
   const parallaxInputRef = useParallaxInput(
     containerRef,
@@ -97,6 +233,15 @@ export function Stage({
       visible: boolean;
     }>
   >([]);
+
+  const [lightGizmo, setLightGizmo] = useState<{ x: number; y: number } | null>(null);
+  const lightPosRef = useRef<{ x: number; y: number; z: number } | null>(null);
+  const layerDragRef = useRef<{
+    layerId: string;
+    planeZ: number;
+    start: THREE.Vector3;
+    startOffset: { x: number; y: number };
+  } | null>(null);
 
   const [projectedHotspots, setProjectedHotspots] = useState<
     Array<{
@@ -163,6 +308,7 @@ export function Stage({
     recording,
     slabCollapsed,
     processing,
+    activeTab,
   });
   latestRef.current = {
     project,
@@ -172,6 +318,7 @@ export function Stage({
     recording,
     slabCollapsed,
     processing,
+    activeTab,
   };
 
   // Initialize Three.js WebGLRenderer once
@@ -392,6 +539,8 @@ export function Stage({
             : 0;
         });
 
+        if (group) applySceneLighting(visualsRef.current, group, proj, params.spread);
+
         const dist = FRONT_CAMERA_D / Math.max(0.4, params.zoom);
         const yawRad = (params.yawDeg * Math.PI) / 180;
         const pitchRad = (params.pitchDeg * Math.PI) / 180;
@@ -454,6 +603,7 @@ export function Stage({
         recording: isRec,
         slabCollapsed: collapsed,
         processing: proc,
+        activeTab: tab,
       } = latestRef.current;
 
       if (!proj) {
@@ -509,7 +659,8 @@ export function Stage({
       }
 
       // Orbit controls enabled in Front, Exploded, and Orbit views
-      controls.enabled = mode === 'front' || mode === 'exploded' || mode === 'orbit';
+      controls.enabled =
+        (mode === 'front' || mode === 'exploded' || mode === 'orbit') && !layerDragRef.current;
       controls.enableDamping = true;
       controls.dampingFactor = proj.scene.orbitDamping;
       controls.autoRotate = mode === 'orbit' && proj.scene.autoRotateOrbit;
@@ -670,6 +821,9 @@ export function Stage({
         }
       });
 
+      // Key light, relighting and cast shadows follow the layers' current positions
+      lightPosRef.current = applySceneLighting(visuals, layerGroup, proj, spreadVal);
+
       if (floorShadowRef.current) {
         const showShadow = proj.scene.floorShadow && !isPano && (mode === 'exploded' || mode === 'orbit');
         floorShadowRef.current.visible = showShadow;
@@ -696,7 +850,7 @@ export function Stage({
           const visVisuals = visuals.filter((v) => v.layer.visible);
           const denom = Math.max(1, visVisuals.length - 1);
           const nextLabels = visVisuals.map((v, vIdx) => {
-            const fracX = -0.44 + (vIdx / denom) * 0.24;
+            const fracX = -0.44 + (vIdx / denom) * 0.62;
             const anchor = new THREE.Vector3(
               v.baseW * fracX * v.mesh.scale.x + v.mesh.position.x,
               v.baseH * 0.5 * v.mesh.scale.y + v.mesh.position.y + 0.16,
@@ -755,6 +909,21 @@ export function Stage({
         setProjectedHotspots((prev) =>
           prev.length === 0 && allHotspots.length === 0 ? prev : allHotspots
         );
+
+        // Draggable key-light handle while the Scene panel is open
+        const lp = lightPosRef.current;
+        if (lp && tab === 'scene' && !isRec && !isPresent && mode !== 'panorama') {
+          const pt = new THREE.Vector3(lp.x, lp.y, lp.z);
+          layerGroup.localToWorld(pt);
+          pt.project(camera);
+          const gx = Math.min(w - 24, Math.max(24, (pt.x * 0.5 + 0.5) * w));
+          const gy = Math.min(h - 24, Math.max(24, (-pt.y * 0.5 + 0.5) * h));
+          setLightGizmo((prev) =>
+            prev && Math.abs(prev.x - gx) < 0.5 && Math.abs(prev.y - gy) < 0.5 ? prev : { x: gx, y: gy }
+          );
+        } else {
+          setLightGizmo((prev) => (prev ? null : prev));
+        }
       }
     };
 
@@ -815,6 +984,10 @@ export function Stage({
       });
       v.outline.innerMat.dispose();
       v.outline.glowMat.dispose();
+      v.shadows.forEach((sh) => {
+        sh.mesh.geometry.dispose();
+        sh.material.dispose();
+      });
     });
     visualsRef.current = [];
 
@@ -862,6 +1035,7 @@ export function Stage({
       img.onload = () => {
         tex.image = img;
         tex.needsUpdate = true;
+        visual.alphaMask = buildAlphaMask(img);
         mat.uniforms.uTexelSize.value.set(
           1 / Math.max(1, img.naturalWidth),
           1 / Math.max(1, img.naturalHeight)
@@ -894,8 +1068,34 @@ export function Stage({
       }
 
       group.add(mesh);
-      return { layer, mesh, material: mat, texture: tex, outline, baseW, baseH };
+      const visual: LayerVisual = {
+        layer,
+        mesh,
+        material: mat,
+        texture: tex,
+        outline,
+        baseW,
+        baseH,
+        shadows: [],
+      };
+      return visual;
     });
+
+    // Every layer casts a shadow onto each layer behind it (flat projection only)
+    if (!isPano) {
+      created.forEach((receiver, i) => {
+        for (let j = i + 1; j < created.length; j++) {
+          const caster = created[j];
+          const smat = createShadowMaterial(receiver.texture, caster.texture, aspect);
+          const smesh = new THREE.Mesh(new THREE.PlaneGeometry(baseW, baseH), smat);
+          smesh.position.z = 0.003;
+          smesh.visible = false;
+          smesh.raycast = () => {};
+          receiver.mesh.add(smesh);
+          receiver.shadows.push({ mesh: smesh, material: smat, caster });
+        }
+      });
+    }
 
     visualsRef.current = created;
     needsRenderRef.current = true;
@@ -972,32 +1172,167 @@ export function Stage({
     needsRenderRef.current = true;
   }, [viewMode, cameraResetNonce, frameAllNonce, project?.id, project?.projection, presentMode, slabCollapsed]);
 
-  // Raycast click to select card
-  const handlePointerDownStage = (e: React.PointerEvent<HTMLDivElement>) => {
+  // Pick the nearest layer whose actual pixels (not its transparent frame) are under the pointer
+  const pickLayerAt = (clientX: number, clientY: number) => {
     const cam = cameraRef.current;
     const host = canvasHostRef.current;
-    if (!cam || !host || visualsRef.current.length === 0) return;
+    if (!cam || !host || visualsRef.current.length === 0) return null;
+    const rect = host.getBoundingClientRect();
+    const ndc = new THREE.Vector2(
+      ((clientX - rect.left) / rect.width) * 2 - 1,
+      -((clientY - rect.top) / rect.height) * 2 + 1
+    );
+    const ray = new THREE.Raycaster();
+    ray.setFromCamera(ndc, cam);
+    const visible = visualsRef.current.filter((v) => v.layer.visible);
+    const hits = ray.intersectObjects(
+      visible.map((v) => v.mesh),
+      false
+    );
+    for (const hit of hits) {
+      const v = visible.find((vv) => vv.mesh === hit.object);
+      if (!v) continue;
+      if (!hit.uv || alphaAtUv(v, hit.uv) > 40) return { visual: v, ray };
+    }
+    // Fall back to the farthest layer (usually the background plate)
+    const last = hits[hits.length - 1];
+    const v = last ? visible.find((vv) => vv.mesh === last.object) : undefined;
+    return v ? { visual: v, ray } : null;
+  };
 
+  const rayToGroupPlane = (ray: THREE.Raycaster, planeZ: number): THREE.Vector3 | null => {
+    const group = layerGroupRef.current;
+    if (!group) return null;
+    group.updateMatrixWorld();
+    const local = ray.ray.clone().applyMatrix4(group.matrixWorld.clone().invert());
+    const plane = new THREE.Plane(new THREE.Vector3(0, 0, 1), -planeZ);
+    return local.intersectPlane(plane, new THREE.Vector3());
+  };
+
+  // Click selects a layer; dragging the already-selected layer moves it around the scene
+  const handlePointerDownCapture = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0 || !project || viewMode === 'panorama') return;
+    if (project.projection === 'equirectangular') return;
+    if ((e.target as HTMLElement).closest('button, [role="slider"]')) return;
+    const picked = pickLayerAt(e.clientX, e.clientY);
+    if (!picked) return;
+    const { visual, ray } = picked;
+    const isBackmost = visualsRef.current.every(
+      (o) => o === visual || !o.layer.visible || o.layer.depth >= visual.layer.depth
+    );
+    if (
+      visual.layer.id !== selectedLayerId ||
+      visual.layer.locked ||
+      isBackmost ||
+      visual.layer.role === 'background'
+    ) {
+      return;
+    }
+    const planeZ = visual.mesh.position.z;
+    const start = rayToGroupPlane(ray, planeZ);
+    if (!start) return;
+
+    layerDragRef.current = {
+      layerId: visual.layer.id,
+      planeZ,
+      start,
+      startOffset: { ...visual.layer.offset },
+    };
+    if (controlsRef.current) controlsRef.current.enabled = false;
+    // Snapshot for undo, then move without flooding history
+    updateLayer(visual.layer.id, { offset: { ...visual.layer.offset } }, true);
+
+    const host = canvasHostRef.current;
+    const onMove = (m: PointerEvent) => {
+      const drag = layerDragRef.current;
+      const cam = cameraRef.current;
+      if (!drag || !cam || !host) return;
+      const rect = host.getBoundingClientRect();
+      const r = new THREE.Raycaster();
+      r.setFromCamera(
+        new THREE.Vector2(
+          ((m.clientX - rect.left) / rect.width) * 2 - 1,
+          -((m.clientY - rect.top) / rect.height) * 2 + 1
+        ),
+        cam
+      );
+      const pt = rayToGroupPlane(r, drag.planeZ);
+      if (!pt) return;
+      const nx = THREE.MathUtils.clamp(drag.startOffset.x + (pt.x - drag.start.x) / 2.5, -1, 1);
+      const ny = THREE.MathUtils.clamp(drag.startOffset.y + (pt.y - drag.start.y) / 2.5, -1, 1);
+      updateLayer(drag.layerId, { offset: { x: Number(nx.toFixed(3)), y: Number(ny.toFixed(3)) } }, false);
+      needsRenderRef.current = true;
+    };
+    const onUp = () => {
+      layerDragRef.current = null;
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+  };
+
+  const handlePointerDownStage = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (visualsRef.current.length === 0) return;
     const downX = e.clientX;
     const downY = e.clientY;
     const onUp = (upEvt: PointerEvent) => {
       window.removeEventListener('pointerup', onUp);
       if (Math.hypot(upEvt.clientX - downX, upEvt.clientY - downY) > 6) return;
-      const rect = host.getBoundingClientRect();
-      const ndc = new THREE.Vector2(
-        ((upEvt.clientX - rect.left) / rect.width) * 2 - 1,
-        -((upEvt.clientY - rect.top) / rect.height) * 2 + 1
-      );
-      const ray = new THREE.Raycaster();
-      ray.setFromCamera(ndc, cam);
-      const meshes = visualsRef.current.filter((v) => v.layer.visible).map((v) => v.mesh);
-      const hits = ray.intersectObjects(meshes, false);
-      if (hits.length > 0) {
-        const hitId = hits[0].object.userData.layerId as string | undefined;
-        if (hitId) selectLayer(hitId);
-      }
+      const picked = pickLayerAt(upEvt.clientX, upEvt.clientY);
+      if (picked) selectLayer(picked.visual.layer.id);
     };
     window.addEventListener('pointerup', onUp, { once: true });
+  };
+
+  // Drag the key light handle to move the light around the scene
+  const handleLightDrag = (e: React.PointerEvent<HTMLButtonElement>) => {
+    e.stopPropagation();
+    e.preventDefault();
+    if (!project) return;
+    const lp = lightPosRef.current;
+    if (!lp) return;
+    const cardH = 5.4;
+    const cardW = cardH * (project.width / Math.max(1, project.height));
+    const planeZ = lp.z;
+    updateOptics(
+      { shadowDirX: project.optics.shadowDirX, shadowDirY: project.optics.shadowDirY },
+      true
+    );
+    const host = canvasHostRef.current;
+    const onMove = (m: PointerEvent) => {
+      const cam = cameraRef.current;
+      if (!cam || !host) return;
+      const rect = host.getBoundingClientRect();
+      const r = new THREE.Raycaster();
+      r.setFromCamera(
+        new THREE.Vector2(
+          ((m.clientX - rect.left) / rect.width) * 2 - 1,
+          -((m.clientY - rect.top) / rect.height) * 2 + 1
+        ),
+        cam
+      );
+      const pt = rayToGroupPlane(r, planeZ);
+      if (!pt) return;
+      updateOptics(
+        {
+          shadowDirX: Number(THREE.MathUtils.clamp(pt.x / (cardW * 0.6), -1.5, 1.5).toFixed(3)),
+          shadowDirY: Number(THREE.MathUtils.clamp(pt.y / (cardH * 0.6), -1.5, 1.5).toFixed(3)),
+        },
+        false
+      );
+      needsRenderRef.current = true;
+    };
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
   };
 
   // Drag panorama camera directly when in 360° view
@@ -1046,6 +1381,7 @@ export function Stage({
       className={`relative h-full w-full overflow-hidden ${
         project?.scene.stageBg === 'checker' ? 'checkerboard-bg' : ''
       }`}
+      onPointerDownCapture={handlePointerDownCapture}
       onPointerDown={(e) => {
         handlePointerDownStage(e);
         handlePanoDrag(e);
@@ -1094,6 +1430,26 @@ export function Stage({
                 <span>{lbl.name}</span>
               </button>
             )
+        )}
+
+        {/* Draggable key light handle */}
+        {lightGizmo && (
+          <button
+            type="button"
+            title="Key light: drag to move the light. Shadows, shading and rim light follow."
+            aria-label="Move key light"
+            onPointerDown={handleLightDrag}
+            onDoubleClick={(e) => e.stopPropagation()}
+            style={{
+              transform: `translate3d(${lightGizmo.x}px, ${lightGizmo.y}px, 0) translate(-50%, -50%)`,
+              background: 'radial-gradient(circle, #FFF6E0 0%, #FFD27A 45%, rgba(255,210,122,0.0) 72%)',
+              boxShadow: '0 0 28px 6px rgba(255, 210, 122, 0.55)',
+              touchAction: 'none',
+            }}
+            className="pointer-events-auto absolute top-0 left-0 z-20 flex h-9 w-9 cursor-move items-center justify-center rounded-full border border-white/70"
+          >
+            <span className="h-2.5 w-2.5 rounded-full bg-white" />
+          </button>
         )}
 
         {/* Projected Interactive Hotspots */}
