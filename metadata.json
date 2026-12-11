@@ -1,0 +1,6 @@
+{
+  "name": "Layer Explode Studio",
+  "description": "3D spatial layer decomposition, parallax studio, and production export suite powered by Gemini Nano Banana 3.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

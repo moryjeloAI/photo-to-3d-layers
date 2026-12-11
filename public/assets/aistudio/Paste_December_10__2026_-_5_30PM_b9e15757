@@ -1,0 +1,575 @@
+# Layer Explode Studio: Master Build Prompt for Google AI Studio (Frost Glass edition)
+
+> **How to use:** copy everything below the line into Google AI Studio → Build.
+> In the same message, attach the two 4K UI references from `mockup/`: `frost-dark-exploded-layers.png` and `frost-light-front-optics.png`. Then send.
+> After that, paste the follow-up prompts from `02-follow-up-prompts.md` one at a time.
+
+---
+
+You are a senior product engineer and a senior product designer. Build **Layer Explode Studio**, a production-quality web app. It turns one photo into editable, depth-sorted RGBA layers with Google's Nano Banana image models, shows them as a 3D card stack, and exports them for web, design, motion, and 3D work.
+
+Stack: **React 18 + TypeScript + Tailwind CSS + Three.js (@react-three/fiber + @react-three/drei) + motion (framer-motion) + zustand + JSZip + ag-psd + gifenc + idb-keyval + @google/genai**.
+
+The attached images are the visual reference. Match their layout, colors, translucency, and typography closely. The design must feel **minimal, elegant, calm, and silky-smooth**: few visible controls, generous space, soft frosted glass, and fluid spring animations. It must also be **user-friendly** for a first-time user.
+
+**Do NOT copy the old "Layer Explode" look:**
+- no flat charcoal background
+- no opaque grey panels
+- no right-side inspector
+- no top pill bar holding the view toggle
+- no bottom shortcut legend
+
+---
+
+## 0. Build priorities
+
+Build in this order. **P0 must be fully working before anything else.** P1 and P2 must exist in the UI and work. If you run out of room, keep the UI entry point, mark it with a small "Soon" tag, and list what is unfinished in your final message.
+
+- **P0:**
+  - the Frost Glass design system, the ambient backdrop, and the layout
+  - the upload and decomposition pipeline
+  - the Three.js stage (Front / Exploded / Orbit)
+  - the Layers panel, Depth Rail, Camera Dock, and keyboard shortcuts
+  - ZIP and PSD export
+  - Projects (IndexedDB) with 2 built-in samples
+  - API key settings, toasts, and first-run tips
+- **P1:** 360° Panorama mode, Compose (text, logo, and AI element layers), Optics (DoF, haze, shadows, edges), Motion recorder (up to 4K), Web Embed builder, GLB export.
+- **P2:** AI Lab (depth/normal maps, brush touch-up, upscale 2K/4K, auto-overscan, aspect remix, variations), After Effects export, contact sheet, design tokens, command palette, batch queue.
+
+---
+
+## 1. Visual system: "Frost Glass"
+
+**Concept:** the UI is made of soft frosted glass floating over the user's own image. The app background is an **ambient backdrop**: the current project's image, hugely blurred and darkened (or lightened, in Light mode). Every project therefore gets its own color mood, and the glass panels pick up those colors through `backdrop-filter`. The image is always the hero. The UI is quiet, translucent, and elegant, like visionOS or a high-end camera app.
+
+### 1.1 Ambient backdrop (behind everything)
+- Make a 96px-wide downscaled composite of the visible layers. Show it full-bleed behind the WebGL canvas, scaled 1.2× (so the blur never shows edges), with the CSS filter `blur(80px) saturate(1.5) brightness(0.40)` in Dark and `blur(80px) saturate(1.25) brightness(1.12)` in Light.
+- On top of it: a vignette veil and a 6% noise grain (SVG feTurbulence, `mix-blend-mode: overlay`). The grain prevents gradient banding on large and 4K displays.
+  - Dark veil: `radial-gradient(ellipse 80% 70% at 55% 45%, transparent, rgba(8,9,14,.55))`.
+  - Light veil: `rgba(250,249,252,.58)`.
+- The WebGL canvas uses `alpha: true` with a transparent clear color, so the backdrop shows through.
+- When the project changes, cross-fade the backdrop over 800ms. With no image (empty state), use a slow-drifting soft gradient: dark `#0B0C10` with faint periwinkle and peach blobs.
+
+### 1.2 Design tokens (CSS variables plus the Tailwind config)
+
+| Token | Frost Dark (default) | Frost Light |
+|---|---|---|
+| `--glass` (panel fill) | `rgba(255,255,255,0.075)` | `rgba(255,255,255,0.50)` |
+| `--glass-2` (selected/hover surface) | `rgba(255,255,255,0.13)` | `rgba(255,255,255,0.82)` |
+| `--glass-in` (fields inside panels) | `rgba(255,255,255,0.06)` | `rgba(255,255,255,0.50)` |
+| `--stroke` (1px panel border) | `rgba(255,255,255,0.13)` | `rgba(255,255,255,0.80)` |
+| `--stroke-2` | `rgba(255,255,255,0.20)` | `rgba(16,18,26,0.10)` |
+| `--highlight` (specular top edge) | `inset 0 1px 0 rgba(255,255,255,0.16)` | `inset 0 1px 0 rgba(255,255,255,0.95)` |
+| `--shadow` | `0 30px 70px -24px rgba(0,0,0,0.62)` | `0 30px 70px -30px rgba(50,40,70,0.35)` |
+| `--blur` | `blur(36px) saturate(175%)` | same |
+| `--text` / `--text-2` / `--text-3` | white at 94% / 62% / 40% | `#10121A` at 100% / 60% / 38% |
+| `--accent` (focus, active, selection) | `#AFC0FF` (ice periwinkle) | `#5164F0` |
+| `--accent-soft` | `rgba(175,192,255,0.20)` | `rgba(81,100,240,0.13)` |
+| `--primary-bg` / `--primary-fg` (main buttons) | `rgba(255,255,255,0.94)` / `#0C0D12` | `#10121A` / `#FFFFFF` |
+| `--ok` / `--warn` / `--err` / `--rec` | `#6FE3B5` / `#FFD27A` / `#FF8A8A` / `#FF7A7A` | `#14A86F` / `#C98A00` / `#E5484D` / `#F04D4D` |
+
+- **Glass recipe** (one reusable `.glass` class): `background: var(--glass); backdrop-filter: var(--blur); border: 1px solid var(--stroke); box-shadow: var(--highlight), var(--shadow)`.
+- Elements *inside* a glass panel use flat translucent fills (`--glass-in`, `--glass-2`). **Never nest backdrop-filter**, because it's expensive and looks muddy.
+- **Adaptive accent (Settings → "Tint UI from image", on by default):** derive the accent from the image palette. Pick the most saturated palette color, then clamp it to the contrast rule in §1.6. Fall back to the default accent if it fails.
+- **Layer identity colors** (soft pastels that glow nicely on glass): `L1 #FF8A7A coral · L2 #7CB6FF sky · L3 #5EE0B0 mint · L4 #F7CF6B butter · L5 #C3A3FF lilac · L6 #5ED8EC aqua · Background #B9BCC6 silver`. The same color appears on four things: the layer thumbnail's ring, the 3D card outline (with a soft glow), the card's floating label, and the Depth Rail dot.
+
+### 1.3 Typography
+- **Wordmark:** *Instrument Serif* italic, 21px: "Layer Explode".
+- **UI:** *Geist*, 13px base, weights 500 and 600. Panel titles are 17px/600 with tracking −0.01em. Section titles are sentence case, 12.5px/500 (no shouty uppercase, except the tiny "NEAR / FAR / PRO" labels).
+- **Numbers, values, keycaps, and file sizes:** *Geist Mono* with tabular numerals.
+
+### 1.4 Shape and spacing
+- Radii: the floating slab 26px, capsules fully rounded (height/2), rows 16px, fields 12px, thumbnails 9px, keycaps 6px, the 3D cards and the Front-view frame 14–22px.
+- Floating elements sit 16px from the window edges. Internal padding is 16–18px, and there are no hard dividers except 1px `--stroke` hairlines between sections.
+- Hit targets are ≥ 36px (≥ 44px in the dock).
+
+### 1.5 Motion system ("smooth" is a feature)
+- Use **motion (framer-motion)** springs for UI:
+  - default: `{ type: 'spring', stiffness: 380, damping: 32 }`
+  - gentle: `{ stiffness: 220, damping: 28 }`
+- **Panel enter:** opacity 0→1, y 8→0, `filter: blur(8px)`→0, over 240ms. **Tab switch:** cross-fade plus a 6px slide.
+- **Segmented controls** have a sliding highlight pill (`layoutId`) that glides between options.
+- **Layer reorder:** FLIP/`layout` animation. The expanded row grows its height with a spring.
+- **Hover:** glass brightens to `--glass-2` over 120ms, plus 1px lift. **Press:** scale 0.97.
+- **Numbers tween** when changed programmatically (reset, auto-space).
+- **3D camera transitions:** 700ms ease-in-out-cubic, interruptible (each new tween starts from the current values). Parallax uses critically damped springs, never linear lerps.
+- **Toasts** slide in from the top-right with a spring and blur-in, and auto-dismiss with a 4s progress hairline.
+- Keep a steady 60fps. Animate only `transform`, `opacity`, and `filter`.
+- `prefers-reduced-motion` gives instant transitions and no idle animation.
+
+### 1.6 Legibility and accessibility on glass (required)
+- Body text contrast must be **≥ 4.5:1** against the effective panel color. Estimate the backdrop's average luminance behind each panel (sample the downscaled composite). If contrast would drop, raise the panel fill (`--glass`) automatically, up to 0.22 in Dark or 0.75 in Light.
+- **Settings → Reduce transparency** (also follows `prefers-reduced-transparency`): replace all glass with solid tinted surfaces (`#16171C` dark / `#F7F6F9` light) and turn off the blur.
+- Visible focus ring everywhere: `0 0 0 3px var(--accent-soft)` plus a 1px `--accent` border.
+- If `backdrop-filter` is unsupported, fall back to the Reduce-transparency surfaces.
+
+### 1.7 4K and high-DPI crispness
+- Everything in the UI is vector: Lucide icons at 1.6 stroke, and CSS for borders and shadows. Use no raster UI assets.
+- The layout scales cleanly from 1280px to 3840px. Above 2560px wide, bump the base font size to 14px and the panel width to 400px (CSS clamp).
+- 3D preview renders at the device pixel ratio up to 2 by default. **Settings → Preview quality:** Balanced (DPR ≤ 1.5) / Sharp (DPR ≤ 2, default) / Native 4K (full DPR, for 4K monitors with a good GPU).
+- Exports and AI results keep the full original resolution. Upscale and video offer **4K UHD** (§5.6, §5.8).
+
+---
+
+## 2. Layout (desktop reference 1440×900; scales to 4K)
+
+Everything floats over the full-bleed ambient backdrop and 3D stage. There are **no edge-to-edge bars**.
+
+```
+╭─ brand capsule ───────────────────────╮      hint text (fades)      ╭─ actions capsule ──────────────────╮
+│ ◧ Layer Explode │ ● Desert Camper ▾   │                             │ 🔍  ● Nano Banana 3  ☀  [Export|▾] │
+╰───────────────────────────────────────╯                             ╰────────────────────────────────────╯
+╭─ glass slab (rail + panel) ───╮                                                     ╭─ toast ─────────╮
+│ ⊕ │ Layers 6        ⇅ ↺ +     │                                                     ╰─────────────────╯
+│ ▢ │ Front to back · drag…     │                                                           ╭───╮
+│ ─ │ ◯ Saguaro Cactus    ⋯     │                3D STAGE (transparent canvas)              │ N │
+│ ◈ │ ◯ Camper Van   👁 🔓 ⋯    │                                                           │ ● │ Depth
+│ ◎ │   [Depth][Opacity][Scale] │                                                           │ ◉ │ Rail
+│ ⇩ │ ◯ Road & Scrub      ⋯     │                                                           │ ● │
+│ ─ │ …                         │                                                           │ F │
+│ T │ ╭ Tip card ─────────────╮ │                                                           ╰───╯
+│ ◐ │ ╰───────────────────────╯ │
+│ ▤ │                           │    ╭─ camera dock ──────────────────────────────────────────────╮
+│ ✦ │ ● Studio · 9 calls · 99%  │    │ (Front)(Exploded)(Orbit)(360°)  Spread 0.62×  Parallax 1.10×  ◎ ● ⤢ │
+│PRO│                           │    ╰─────────────────────────────────────────────────────────────╯
+╰───────────────────────────────╯
+```
+
+### 2.1 Brand capsule (top-left, glass, 46px tall)
+- The logo mark: three offset rounded squares outlined in silver, sky, and coral.
+- The wordmark "Layer Explode".
+- A hairline divider.
+- A status dot (green when saved, with a soft glow; amber while saving) and the project name with ▾. The menu offers: Rename, Duplicate, Open Projects…, Export .lxs project, Delete.
+
+### 2.2 Actions capsule (top-right, glass)
+- Search icon (opens the ⌘K Command Palette).
+- Model status: a glowing dot plus "Nano Banana 3". It turns into an amber "Add API key" when no key is set.
+- Theme toggle (sun/moon).
+- **Export split button** (the primary style). Main click = **Download layers (ZIP)**. ▾ opens a glass menu: PSD, Video loop, GIF, GLB, Web Embed…, After Effects, Contact sheet, Design tokens, All formats….
+
+### 2.3 Glass slab (left)
+16px from the left and bottom, 74px from the top, 360px wide (400px above 2560px). It holds the tool rail and the panel in one sheet.
+- **Rail** (58px, inside the slab, separated by a hairline):
+  - **New** (a filled primary circle "+": Upload, Paste, From URL, Open .lxs, Samples) and **Projects**.
+  - Divider, then **Layers ⌘1 · Scene ⌘2 · Export ⌘3**.
+  - Divider, then the Pro tools **Compose ⌘4 · Optics ⌘5 · Motion ⌘6 · AI Lab ⌘7**. They are visible only when Pro is on, and they fade and slide in with a 40ms stagger.
+  - At the bottom: the **PRO** switch (accent with glow when on, ⌘.), Settings, and Help & shortcuts (?).
+  - The active rail item gets a `--glass-2` tile with the highlight.
+- **Panel:**
+  - Title (17px/600), a count chip, and icon actions on the right.
+  - A one-line friendly subtitle in `--text-3`, e.g. "Front to back · drag to reorder".
+  - Scrollable content with a soft fade mask at the top and bottom edges. There is **no sticky footer**, because Export lives top-right.
+  - ⌘B collapses the slab to just the rail, with a spring width animation.
+
+### 2.4 Stage, hint, rail, dock, toasts
+- **Hint** (top-center between the capsules): 12px `--text-3`, no background. It changes with the view and fades out 4s after the last mouse movement:
+  - Exploded: "Drag to orbit · Scroll to zoom · Right-drag to pan"
+  - Front: "Move the mouse or use ← → ↑ ↓ to look around · hold C to compare"
+- **Depth Rail** (right edge, glass capsule, 48px wide, 56% of the height): see §3.2.
+- **Camera Dock** (bottom, centered in the free stage area, glass capsule, 60px tall): see §3.3.
+- **Toasts:** top-right under the actions capsule, as glass capsules.
+- **View options:** a "⋯" button at the end of the dock opens a small glass popover with:
+  - Guides: Off / Thirds / Social safe zones / Grid (key G)
+  - Compare split (hold C)
+  - Depth-map overlay (M)
+  - Card outlines (Shift+O)
+  - Stage background: Ambient / Checker / Black / White
+  - Device frame: Desktop / Tablet / Phone
+- **Front view framing:** the stack sits inside a clipped **image frame** with the exact image aspect ratio, a 22px radius, a soft deep shadow, and a 1px light inner stroke. Parallax happens inside this window, like a real web embed, so edges never show. In Exploded and Orbit views the frame dissolves (animated) and the cards float freely over the ambient backdrop with a soft floor shadow.
+
+**Responsive:**
+- Below 1100px, the slab becomes a bottom sheet and the Depth Rail becomes horizontal above the dock.
+- Below 700px, the viewer and export still work, with a friendly "Best on desktop for editing" note.
+
+---
+
+## 3. Signature controls
+
+### 3.1 Scrub fields ("liquid" sliders, used everywhere)
+- A rounded 12px field (fully rounded in the dock) with a label on the left and a mono value on the right. In narrow grids, use the stacked variant: a small label on top and a larger value below.
+- The **value is shown as a soft liquid fill**: a left-to-right translucent gradient whose width is the value's position. There is no hard edge, no thumb, and no track line. While active, the fill is tinted with `--accent-soft`, with an accent border and a 3px soft focus glow.
+- Interaction:
+  - Drag horizontally anywhere to scrub (Shift = fine ×0.1, Alt = coarse ×5). The cursor becomes `ew-resize`, and a small glass tooltip shows the value while dragging.
+  - **Double-click** to type an exact value.
+  - **Right-click** (or ⌘-click) resets to the default; a tiny ↺ appears on hover when the value differs from the default.
+  - **←/→** step the value when focused, and global shortcuts pause while it has focus.
+  - Hovering for 600ms shows a friendly explanation tooltip, e.g. "Spread: how far apart the layers float in 3D".
+- Build it once as `<ScrubField label min max step value default unit hint variant="inline|stacked|capsule" onChange />`.
+
+### 3.2 Depth Rail
+- A slim vertical glass capsule labeled **NEAR** at the top and **FAR** at the bottom (9px, letter-spaced, `--text-3`), with a 2px gradient track.
+- Each layer is a **glowing dot** in its identity color. The selected dot is larger, has a white ring, and shows a small colored tag ("L2") to its left. Hovering any dot shows the layer name.
+- **Drag a dot** to set that layer's depth live. The 3D card follows with spring damping.
+- The **focus bracket** (accent, a thin `[ ]` across the track) can be dragged and sets the depth-of-field focal plane. It is visible when Focus is on.
+- Double-click the track to **auto-space** evenly. Shift-drag moves all the dots together.
+- Selection stays in sync between the list, the rail, and the 3D cards.
+
+### 3.3 Camera Dock
+1. **View segmented control:** Front `F` · Exploded `E` · Orbit `O` · 360° `P` (360° is enabled only for panoramas). The active option gets a **sliding solid pill** (`--primary-bg`) that glides between options. Each option shows its keycap at low opacity.
+2. **Spread** capsule scrub field (0.00×–1.50×, default 0.15×) and **Parallax** (0.00×–2.50×, default 1.10×).
+3. Round 44px buttons:
+   - **Focus** (DoF on/off; accent-tinted when on).
+   - **Record** (a soft red glowing dot, key R). While recording, the dock morphs to show a mono timer and a progress ring.
+   - **Present** (Tab).
+   - **⋯ View options**.
+
+### 3.4 Keycaps
+Small mono keycaps with a `--glass-in` fill and a `--stroke-2` border appear in tooltips, the dock, tips, and menus. There is **no permanent shortcut legend**. `?` opens the Shortcut Sheet.
+
+### 3.5 Command palette (⌘K)
+A centered glass modal (560px) with fuzzy search over every action. Each row shows an icon, a name, a category, and its keycap. It has a "Recent" section.
+
+---
+
+## 4. Keyboard model
+
+Global shortcuts never fire while the focus is in a text input or textarea, or while a focused scrub field uses the arrow keys. On Windows and Linux, ⌘ = Ctrl.
+
+| Key | Action |
+|---|---|
+| F / E / O / P | Front / Exploded / Orbit / 360° Panorama view |
+| Space | Toggle Front ↔ Exploded |
+| ←↑↓→ / WASD | Parallax look (Front view), or nudge orbit (Exploded) |
+| Tab | Present mode (hide UI) · Esc exits |
+| 0 | Reset camera · Shift+F frame all |
+| 1–9 | Select layer N (front-to-back) |
+| Alt+1–9 | Solo layer N (Alt+click on the eye does the same) |
+| H / L | Hide/show, or lock/unlock, the selected layer |
+| [ / ] | Push the selected layer back / pull it forward in depth (0.02; Shift = 0.10) |
+| − / = | Spread down / up · Shift+− / Shift+= Parallax down / up |
+| G | Cycle guides · M depth-map overlay · Shift+O card outlines · Hold C compare with the original |
+| T | Add text layer (Pro) · B AI brush (Pro) · R record motion |
+| ⌘K | Command palette · ? Shortcut sheet |
+| ⌘Z / ⌘⇧Z | Undo / Redo (all layer, depth, and scene changes are undoable, 100 steps) |
+| ⌘S | Save snapshot · ⌘O upload · ⌘V paste image · ⌘⇧E export |
+| ⌘D / ⌘E / Delete | Duplicate / merge down / delete layer |
+| ⌘B | Collapse the slab · ⌘. toggle Pro · ⌘⇧D toggle Dark/Light |
+
+The **Shortcut Sheet** (`?`) is a glass modal grid of keycaps grouped into View, Layers, Scene, Tools, and File.
+
+---
+
+## 5. Features by workspace
+
+### 5.0 User-friendly by default (required)
+- **First run:** the Desert Camper sample opens immediately in Front view with gentle autoplay parallax. Three **coach marks** follow, one at a time: small glass callouts with a "Next" button that can be dismissed:
+  1. "Drop any photo here to split it into layers"
+  2. "Press Space to see the layers in 3D"
+  3. "Export ready-made web embeds, PSDs, and videos"
+  After that, show the "Tip" card in the Layers panel once. "Show tips again" lives in Help.
+- **Plain language first, details second.** Labels are short ("Spread", "Parallax", "Focus on"). Every control has a hover explanation, and every icon button has a tooltip with its name and shortcut.
+- **Basic mode is calm:** Layers, Scene, and Export only. Pro tools appear only after the PRO switch is turned on.
+- **Everything is undoable**, and destructive actions use an undo toast instead of a confirm dialog (except clearing all projects).
+- **Hover-reveal:** layer row icons (eye, lock, ⋯) appear on hover or selection. Hidden layers always show their eye-off icon, so state is never invisible.
+- **Clear empty, loading, and error states** with one obvious next action.
+
+### 5.1 Empty state and upload
+- **Empty state:** the stage shows a large glass drop card (520px, 26px radius). It contains:
+  - the Instrument Serif headline **"Drop an image to pull it apart."**
+  - the subline "JPG, PNG, WebP, HEIC · up to 40 MB · 360° panoramas detected automatically"
+  - the buttons [Upload] (primary) [Paste ⌘V] [From URL]
+  - "Try a sample" with 2 rounded thumbnails
+- **Drag-over:** the card glows with an accent border, and the backdrop brightens slightly.
+- After a file is chosen, the panel shows the **Decompose sheet**:
+  - Thumbnail, filename, dimensions, and detected aspect ratio.
+  - **Projection:** Auto / Flat photo / 360° equirectangular. Auto picks 360° when the aspect ratio is 2:1 ±2% or the file has GPano XMP metadata, and shows the chip "Looks like a 360° panorama".
+  - **Layers:** Auto (4–6) / 3 / 4 / 5 / 6.
+  - **Quality:** *Fast* (1 clean plate for the background only, ≈N+2 API calls) or *Studio* (a clean plate behind every layer, ≈2N+1 calls). Show the estimated call count.
+  - **Focus hint** (optional): "What matters most? e.g. the van".
+  - Primary button: **Explode image**.
+- Validate the type and size, decode HEIC when possible, and normalize EXIF orientation. **Preserve the original aspect ratio exactly**: portrait, landscape, square, and ultra-wide all work. Accept images up to 8K. Larger ones are downscaled with a notice.
+
+### 5.2 Processing state
+- The stage shows the original image in the Front frame. A soft accent light-sweep passes over it, and as each layer arrives it **peels forward** into the stack: a progressive reveal, not a spinner. The ambient backdrop pulses very slowly.
+- The panel shows a live checklist with mono counters and a Cancel button (AbortController):
+  1. Reading the scene…
+  2. Naming layers and estimating depth…
+  3. Cutting mattes (2/5)…
+  4. Rebuilding hidden areas (1/4)…
+  5. Building the 3D stack…
+- Subtitle: "Analyzing scene depth and isolating layers…"
+- If a step fails, keep the finished layers, mark the failed step in `--err` with **Retry step**, and never lose the upload.
+
+### 5.3 Layers tab (default)
+- Header: "Layers", a count chip, then icon actions **Auto-space**, **Reset depths**, and **Add** (+: Text, Image/Logo, AI element; Pro only). Subtitle: "Front to back · drag to reorder".
+- Rows (54px, 16px radius) ordered **front-to-back**. Drag to reorder (with a FLIP animation); reordering also re-sorts the depths. Each row shows:
+  - A 42×30 thumbnail on a subtle checkerboard with a **1.5px identity-color ring and a soft glow**.
+  - The name (double-click or F2 to rename), e.g. "Camper Van". Text layers get a tiny "TEXT" tag.
+  - A mono meta line in `--text-3`: `Z 0.78 · 512 KB`.
+  - Hover/selected icons: eye, lock, ⋯ (Solo, Duplicate, Merge down, Split with AI, Replace with AI, Download PNG, Delete).
+- The **selected** row becomes a `--glass-2` tile with the highlight and expands (with a spring) to show 3 stacked scrub fields: **Depth**, **Opacity**, and **Scale** (overscan). With Pro on, a second row adds **X**, **Y**, and **Blend**.
+- The background layer is pinned last and cannot be dragged above other layers.
+- At the bottom: the one-time Tip card, and a tiny mono status line: "● Studio · 9 calls · 38 s · 99.2% match".
+
+### 5.4 Scene tab
+- **Camera:** FOV (20–60°), orbit damping, auto-rotate in Orbit (on/off plus speed).
+- **Interaction preview:** Mouse / Gyro (simulated by dragging) / Scroll (layers separate as you scroll) / Autoplay. These match the Web Embed modes.
+- **Overscan:** a global Auto-overscan toggle. When on, compute the minimum scale per layer from the max parallax so empty edges never show, and display the computed % per layer.
+- **Stage:**
+  - Background: Ambient / Checker / Black / White.
+  - Floor shadow.
+  - Card outlines: Auto (fade in for Exploded, out for Front) / Always / Never.
+  - Card labels.
+- **Projection:** Flat / 360° Panorama. Switching re-maps the textures without re-running the AI.
+- **Appearance:** Dark / Light, Tint UI from image, Reduce transparency, Preview quality.
+
+### 5.5 Optics tab (Pro)
+- **Depth of field:** on/off, "Focus on" (a layer picker synced to the Depth Rail bracket), **Aperture**, and **Rack focus** (moves the focal plane from near to far).
+- **Atmosphere:** haze color (swatch plus an eyedropper that samples the image), **Density**, and **Falloff**. Far layers are tinted toward the haze (aerial perspective).
+- **Layer shadows:** Strength, Softness, and a light-direction puck.
+- **Relief** (needs a depth map): displace the cards by the depth map for volume.
+- **Color** (selected layer): Exposure, Warmth, Tint, Saturation, Contrast, and "✦ Match to background".
+- **Edges** (selected layer): Feather, Choke/Expand, **Defringe**, and **Clean spill** (decontaminate). Run these non-destructively in an OffscreenCanvas worker.
+
+### 5.6 Motion tab (Pro)
+- **Presets** shown as glass cards with tiny looping previews:
+  - Pendulum Sway
+  - Slow Orbit
+  - Dolly Push-In
+  - Rack Focus Sweep
+  - **Vertigo** (dolly zoom)
+  - **Unstack Reveal**
+  - **Scroll Story**
+  - **Ken Burns Drift**
+- **Format:**
+  - 16:9 HD 1920×1080 · **16:9 4K UHD 3840×2160**
+  - 9:16 1080×1920 · **9:16 4K 2160×3840**
+  - 1:1 1080 · 4:5 1080×1350 · Custom
+  - Show social safe-zone guides for the chosen format.
+- **Duration:** 4 / 6 / 8 / 10s. **FPS:** 24 / 30 / 60. **Seamless loop:** all preset curves are periodic over t ∈ [0,1).
+- **Keyframes:** a mini timeline with 2–6 keys (camera, spread, focus, parallax) and per-segment easing (linear, ease-in-out, spring). K adds a key.
+- **Record:** render offline on an offscreen canvas at the target resolution (independent of the window size), with outlines, labels, and guides hidden.
+  - Use WebCodecs `VideoEncoder` with `mp4-muxer` for frame-accurate MP4. Use H.264 High for ≤1080p, and try HEVC, then AV1, then H.264 Level 5.1 for 4K, falling back automatically.
+  - Fallback: `canvas.captureStream(60)` with `MediaRecorder`, trying `video/mp4;codecs=avc1`, then `video/webm;codecs=vp9`, then `video/webm`.
+  - Show an estimated render time and file size before recording.
+- Also export **GIF** (gifenc, 480px, 15fps, for email), a **Poster frame** PNG, and a **PNG sequence** ZIP.
+
+### 5.7 Compose tab (Pro)
+- **Text layer** ("text behind the subject"): a headline at any depth, for the magazine-cover or YouTube-thumbnail effect. It has Google Fonts (12 preloaded display fonts), weight, size, tracking, line height, color, alignment, uppercase, and a **Knockout** option. It renders as a canvas texture at full resolution, stays editable, and exports as a named layer.
+- **Image / Logo layer:** upload a PNG or SVG with alpha. Place, scale, and set its depth.
+- **AI element:** a prompt plus a target depth, e.g. "a flock of birds far away in the sky". It is generated in the scene's lighting, matted, and inserted as a new RGBA layer.
+- **Hotspots:** clickable pins on a layer with a title, text, and URL. They move with the parallax and export into the Web Embed.
+- **Brand Kit:** saved colors, fonts, and logo (IndexedDB), reused in every project.
+
+### 5.8 AI Lab tab (Pro)
+Each tool shows its estimated API calls and a Run button, and every result is undoable.
+1. **Depth & Normal maps:** a monocular depth map (white = near) and a camera-space normal map. Show them as overlays with an opacity scrub. They are included in exports and power Relief.
+2. **AI Brush:** paint a mask over the selected layer (B; `[`/`]` for size while the brush is active; Alt erases), then enter a prompt such as "clean up the edge halo". It sends BASE_IMAGE plus MASK, and **only the masked pixels change** (guarded composite, §6.5).
+3. **Upscale 2K / 4K:** the selected layer or the whole stack. Alpha comes from the upscaled matte.
+4. **Auto-overscan (outpaint):** extend the far layers by 4–12% per side with generated content.
+5. **Aspect remix:** outpaint the stack to 16:9 / 9:16 / 1:1 / 4:5 / 21:9 as linked Variants.
+6. **Variations:** regenerate only the background or one layer: dawn, noon, golden hour, night, a season, weather, or a custom prompt. Variants appear in a filmstrip for A/B ads.
+7. **Split layer:** for example, "separate the palm trees from the wall".
+8. **Alt text and captions:** alt text (≤125 characters), an SEO description, and 5 keywords for the Web Embed.
+
+### 5.9 Projects sheet
+- A glass sheet that slides in from the left over the slab (520px). It has search, sort (Recent / Name / Layers), and a grid of rounded cards. Each card shows a thumbnail with the ambient color glow behind it, the name, a relative date, the layer count, and chips (360°, Pro, Variants).
+- Card ⋯ menu: Open, Duplicate, Rename, Export .lxs, Delete (with undo).
+- **Samples**, procedurally drawn with canvas at load time (they work offline with no key):
+  1. **"Desert Camper — Golden Hour"** (3:2): Golden Sky → Far Mesas → "WANDER" text → Road & Scrub → Camper Van → Saguaro Cactus.
+  2. **"Night Canyon 360°"** (2:1 equirectangular): Starry sky → Distant ridges → Canyon walls → Campfire and tent. Its left and right edges wrap seamlessly.
+- Persist with IndexedDB (idb-keyval): project JSON plus layer blobs, with separate thumbnails. Autosave 1.5s after the last change. Show storage usage and "Clear cache" in Settings.
+- **Project file (.lxs):** a ZIP with `project.json`, `layers/*.png`, `maps/*.png`, and `source.jpg`. Open it via New or by drag-and-drop.
+
+### 5.10 Compare and quality check
+- **Hold C** to show the original image.
+- **Compare split:** a draggable glass wiper with "Original | Layers" labels.
+- **Fidelity check:** diff the Front composite against the original, show a heat overlay and a score ("99.2% match"), and let the user click a hot area to select the responsible layer.
+
+---
+
+## 6. AI pipeline (Nano Banana via @google/genai)
+
+### 6.1 Keys and models
+- **Key resolution order:** the AI Studio environment key (`process.env.API_KEY` or `process.env.GEMINI_API_KEY`, if present), then `localStorage['lxs.apiKey']`. If neither exists, open the glass **API Key modal** on the first AI action (samples work without a key). The modal has a password field, a "Get a key" link to aistudio.google.com/apikey, **Test key** (a tiny `models.list` call that shows ✓ or ✗), and the note "Stored only in this browser."
+- Create a **model registry** in `src/ai/models.ts`:
+  ```ts
+  export const IMAGE_MODEL_CANDIDATES = [
+    'gemini-nano-banana-3',      // preferred
+    'gemini-3-pro-image',        // Nano Banana Pro
+    'gemini-nano-banana-2.1',
+    'gemini-3.1-flash-image',    // Nano Banana 2
+    'gemini-2.5-flash-image',    // Nano Banana (fallback)
+  ];
+  export const VISION_MODEL_CANDIDATES = ['gemini-2.5-flash', 'gemini-3-flash', 'gemini-flash-latest'];
+  ```
+  On startup with a key, call `ai.models.list()`, keep the candidates that exist, and use the first one. Settings has a dropdown to override this, and the active model shows in the actions capsule. On a 404 or "model not found", fall back to the next candidate automatically and show an info toast.
+
+### 6.2 Step A: Scene analysis (vision model, JSON)
+Send the image (downscaled to 1536px on the long side) with `responseMimeType: 'application/json'` and a `responseSchema` matching:
+```json
+{
+  "sceneTitle": "string, ≤5 words, Title Case",
+  "projection": "flat | equirectangular",
+  "altText": "string, ≤125 chars",
+  "palette": ["#hex x5, dominant to accent"],
+  "focalLayerId": "L2",
+  "layers": [
+    {
+      "id": "L1",
+      "name": "2–4 words, Title Case, concrete (e.g. 'Saguaro Cactus')",
+      "role": "foreground | subject | midground | far | background",
+      "depth": 0.0,
+      "segmentLabel": "precise description of exactly which pixels belong to this layer",
+      "box_2d": [0, 0, 1000, 1000]
+    }
+  ]
+}
+```
+Prompt:
+> "You are a VFX compositing supervisor preparing a 2.5D parallax shot. Split this image into {N or '4 to 6'} depth layers. Order them front-to-back. The last layer is always 'Background' (sky and the farthest scenery). Group objects that sit at the same distance or touch each other. Every pixel must belong to exactly one layer. Give depth 1.0 to the nearest layer and 0.0 to the background, spaced by true perceived distance, not evenly. {If the user gave a focus hint: 'Isolate "<hint>" as its own layer with very precise boundaries.'} {If equirectangular: 'This is a 360° equirectangular panorama; the left and right edges are continuous.'} Return only JSON matching the schema."
+
+### 6.3 Step B: Mattes (alpha masks)
+- **Primary:** the vision model's native segmentation. Ask for `[{box_2d, mask, label}]` for each `segmentLabel` with thinking disabled (`thinkingConfig: { thinkingBudget: 0 }`). Decode each base64 PNG mask, resize it into its `box_2d` (normalized 0–1000, `[y0,x0,y1,x1]`), and place it on a full-size canvas.
+- **Fallback:** ask the image model: "Return a black-and-white matte of this exact image at the same framing. Pure white = pixels that belong to: {segmentLabel}. Pure black = everything else. Anti-alias the edges only. No text, no borders, no other changes."
+- **Post-process in a worker:** threshold at 127 with a 1px soft edge, fill holes (< 0.05% of the area), remove islands (< 0.02%), and apply a 0.75px feather. Make the mattes mutually exclusive by giving overlapping pixels to the frontmost layer.
+
+### 6.4 Step C: Clean plates
+- Plate₀ = the original. **Plateₖ** is the original with layers 1..k removed and realistically reconstructed. Run these in parallel from the original with a concurrency limit of 2. Prompt:
+  > "Edit this image: completely remove {labels of layers 1..k} and realistically reconstruct what was behind them. Continue the surfaces, perspective, lighting, shadows, film grain and colour grade naturally. Do not add new objects, people or text. Keep every other pixel unchanged. Same framing and resolution."
+- *Fast* quality generates only the final plate.
+- **RGBA assembly:** layer k = Plateₖ₋₁ × matteₖ (re-segmented on Plateₖ₋₁ in Studio quality). Background = the final plate. Layer 1 uses the original pixels.
+
+### 6.5 Alignment and resolution guards (required)
+- **Aspect:** pick the nearest supported `imageConfig.aspectRatio` (1:1, 3:2, 2:3, 3:4, 4:3, 4:5, 5:4, 9:16, 16:9, 21:9). Pad with mirrored edges, then crop back exactly. Never stretch.
+- **Guarded composite:** every AI-edited image is merged as `original outside the dilated edit mask + AI result inside`, with a 6px feathered seam. Pixels the user didn't ask to change stay bit-identical, and layers stay pixel-aligned.
+- AI calls work at up to 2048px on the long side, or use `imageSize: '2K' | '4K'` where the model supports it. Keep the full-resolution original for compositing and exports.
+- If the model returns text without an image, or refuses, show its text in a toast and keep the previous state.
+- Nano Banana images have **no alpha channel**. All transparency comes from the mattes, applied client-side.
+
+### 6.6 Errors and limits
+Map errors to clear glass toasts, each with an action:
+- 400 invalid key → "API key rejected" with [Open settings]
+- 403 → "This key can't use {model}" with [Switch model]
+- 429 → "Busy, retrying in 8s…" (exponential backoff with jitter, up to 4 tries, with a visible countdown)
+- 5xx → "Model busy" with [Retry]
+- Network / CORS → "Network blocked"
+- Safety → "The model declined this image"
+Load images from URLs with `fetch(mode: 'cors')`. On a CORS failure, explain it and suggest downloading the image first. Never taint the WebGL canvas.
+
+---
+
+## 7. Exports (the Export button, its ▾ menu, and the Export tab)
+
+The Export tab shows four glass cards: **For Web · For Design · For Motion · For 3D**. Each card has its options and a live size estimate. All image exports keep the **full original resolution** (up to 8K). 4K variants are available after Upscale.
+
+### 7.1 Layers ZIP (main click of Export)
+Visible layers as full-canvas RGBA PNGs (or lossless WebP), named `01_Saguaro-Cactus.png` … front-to-back. Also included: `manifest.json` (names, depths, order, canvas size, palette, altText), `depth.png` and `normal.png` when generated, and `README.txt`.
+
+### 7.2 Layered PSD (ag-psd)
+Exact canvas size, one layer per visible layer, with semantic names, opacity, and hidden flags. ag-psd's `children` array is **bottom-to-top**, so reverse the front-to-back list. Text layers are rasterized and keep their names. A hidden group "AI Maps" holds the depth and normal maps.
+
+### 7.3 After Effects scene (.zip with .jsx)
+PNGs plus `Build_LayerExplode_Scene.jsx`. It creates a comp at the canvas size (30fps, 10s), imports the PNGs from `File($.fileName).parent`, and makes each one a 3D layer at `z = -depth * spread * K` with projective scale compensation (§8.2). It also adds a camera and a "Parallax Control" null with slider controls that are expression-linked to the layers.
+
+### 7.4 GLB (GLTFExporter, binary)
+Planes at their depths with unlit alpha-blended materials (`KHR_materials_unlit`), named nodes, and the camera. For 360° projects, export the concentric spheres. Optional Relief subdivision (128×128).
+
+### 7.5 Web Embed builder (key feature for website builders)
+- A glass modal with a **live preview** in Desktop/Tablet/Phone frames, over the dimmed app.
+- **Options:**
+  - Interaction: Hover / Scroll-driven / Gyroscope (with the iOS "Tap to enable motion" prompt) / Autoplay, or combinations.
+  - Intensity, smoothing, max tilt.
+  - Format WebP / AVIF / PNG, quality, and max width (1280 / 1920 / 2560 / 3840 for 4K displays, served via `srcset`).
+  - Lazy-load, a `prefers-reduced-motion` poster, alt text (prefilled by AI), radius, background, and hotspots.
+- **Performance budget meter** (green < 300 KB, amber < 800 KB, red above), with tips.
+- **Outputs:**
+  1. A single self-contained **.html** file: base64 textures, ~4 KB vanilla JS, a `CONFIG` object, ResizeObserver, `role="img"` plus `aria-label`, and a `<noscript>` poster.
+  2. A **Web Component** ZIP (`<layer-explode src="manifest.json" mode="hover scroll">`).
+  3. A **React component** (`LayerExplode.tsx`).
+  4. **Snippets** for Webflow, Framer, WordPress, Shopify, and Squarespace.
+  5. An **Open Graph image** (1200×630) and the poster.
+
+### 7.6 For Design
+- **Contact sheet** PNG (or PDF): every layer with its name, depth, dimensions, and size, plus the palette and alt text.
+- **Design tokens** from the extracted palette: CSS variables, a Tailwind snippet, and JSON, each with a copy button.
+
+### 7.7 For Motion
+MP4 / WebM (up to 4K UHD), GIF, poster frame, and PNG sequence.
+
+Every export shows a progress toast and runs heavy work off the main thread. Files are named `{project-name}_{type}.{ext}`.
+
+---
+
+## 8. Three.js stage
+
+### 8.1 Card stack (flat projects)
+- One `PlaneGeometry` per layer at the canvas aspect ratio. A custom `ShaderMaterial` handles opacity, haze, per-layer color, and a 13-tap disc blur for DoF. Use `transparent: true`, `depthWrite: false`, `alphaTest: 0.01`, and `renderOrder` by depth (far first). Set `texture.colorSpace = SRGBColorSpace`, `premultiplyAlpha = false`, and anisotropy = max.
+- z = `depth * spread * Z_SCALE` (Z_SCALE ≈ 4 world units).
+- **Card outlines:** a rounded rectangle (radius ≈ 2.5% of the shorter side) drawn with drei `<Line>` at 1.25px in the identity color, plus a soft glow (a second, wider line at 20% opacity, or a bloom-like additive sprite). Opacity is 0 in Front and 0.85 in Exploded/Orbit, animated. The selected card's outline is 2px with a stronger glow.
+- **Card labels:** drei `<Html>` glass capsules (blur, small dot, name). The selected card's label is filled with its identity color and dark text.
+- A soft floor shadow (drei `<ContactShadows>`, low opacity) in Exploded/Orbit.
+
+### 8.2 Front view: pixel-perfect and parallax-safe
+- **Projective scale compensation:** scale each card by `(D − zᵢ) / D`, so every layer projects to exactly the original rectangle.
+- **Parallax input:** the mouse (normalized −1…+1), arrows/WASD (held keys ease in, then spring back), and the gyroscope, all through critically damped springs. It becomes a small camera orbit (±4° × Parallax) plus a counter-offset proportional to `(depth − focalDepth)`, so the focal layer stays anchored.
+- **Overscan:** 1.04 by default for far layers, or the computed minimum when Auto-overscan is on. The stack is clipped by the rounded Front frame.
+
+### 8.3 Transitions
+Front ↔ Exploded ↔ Orbit: tween the camera position, the target, the layer z-values, the outline opacity, and the frame clip together (700ms ease-in-out-cubic, interruptible). Exploded uses a ¾ camera (yaw ≈ +35°, pitch ≈ 14°) with OrbitControls (damping on). Orbit adds auto-rotate.
+
+### 8.4 360° Panorama mode
+- Each layer goes on an **inverted SphereGeometry** (`side: BackSide`). The background gets the largest radius (50), and nearer layers get `50 × (1 − 0.6·depth·spread)`. The camera sits at the center.
+- Drag to look, scroll for FOV (30–100°), and arrows/WASD to look. Parallax comes from small camera translations inside the innermost sphere.
+- In Exploded 360°, the camera pulls outside to show the nested "onion" structure with glowing outlines. The seam must be invisible.
+
+### 8.5 Resource hygiene and performance
+- On each new project, dispose every geometry, material, texture, and render target, revoke object URLs, and terminate idle workers.
+- Use `createImageBitmap` for decoding. Preview textures are at most 4096px (2048px on mobile), and full resolution is kept for export.
+- DPR follows the Preview quality setting. Pause rendering when the tab is hidden, and render on demand when idle.
+- Keep at most about 6 backdrop-filter surfaces on screen at once.
+
+---
+
+## 9. Architecture
+
+```
+src/
+  main.tsx, App.tsx
+  theme/tokens.css, theme/ThemeProvider.tsx, theme/ambient.ts   // backdrop composite + legibility guard + adaptive accent
+  state/store.ts            // zustand; history middleware (undo/redo, 100 steps)
+  state/actions.ts          // single action registry for hotkeys, menus, and the command palette
+  ai/models.ts, ai/client.ts, ai/prompts.ts, ai/pipeline.ts, ai/errors.ts
+  three/Stage.tsx, three/LayerCard.tsx, three/PanoramaStage.tsx, three/CameraRig.ts,
+  three/layerMaterial.ts, three/outlines.tsx
+  ui/Glass.tsx, ui/BrandCapsule.tsx, ui/ActionsCapsule.tsx, ui/Slab.tsx, ui/Rail.tsx,
+  ui/tabs/{Layers,Scene,Optics,Motion,Compose,AILab,Export}.tsx
+  ui/DepthRail.tsx, ui/CameraDock.tsx, ui/ScrubField.tsx, ui/Keycap.tsx, ui/CommandPalette.tsx,
+  ui/ShortcutSheet.tsx, ui/ProjectsSheet.tsx, ui/EmbedBuilder.tsx, ui/ApiKeyModal.tsx,
+  ui/Toasts.tsx, ui/CoachMarks.tsx
+  export/{zip,psd,aeJsx,glb,embedHtml,webComponent,reactComponent,video,gif,contactSheet,tokens,lxs}.ts
+  persist/db.ts
+  samples/desertCamper.ts, samples/nightCanyon360.ts
+  workers/imageOps.worker.ts  // mattes, feather, defringe, palette k-means, fidelity diff, luminance sampling
+  hooks/useHotkeys.ts, hooks/useParallaxInput.ts
+```
+```ts
+type Layer = {
+  id: string; name: string; tagColor: string;
+  role: 'foreground'|'subject'|'midground'|'far'|'background'|'text'|'image'|'ai';
+  depth: number; visible: boolean; locked: boolean; solo: boolean; opacity: number;
+  offset: {x:number;y:number}; scale: number; overscan: number; blend: 'normal'|'multiply'|'screen'|'overlay';
+  grade: {exposure:number;warmth:number;tint:number;saturation:number;contrast:number};
+  edges: {choke:number;feather:number;defringe:boolean;cleanSpill:boolean};
+  sourceBlobKey: string; text?: TextSpec; hotspots?: Hotspot[];
+};
+```
+
+---
+
+## 10. Acceptance checklist
+- [ ] The first load shows the Desert Camper sample instantly (no key needed), with the ambient backdrop, gentle autoplay parallax, and the 3 coach marks.
+- [ ] Glass panels stay readable over bright and dark images (legibility guard), and Reduce transparency works.
+- [ ] All motion is spring-smooth at 60fps. The view pill slides, rows animate when reordered, and camera transitions can be interrupted.
+- [ ] Space, F, E, O, 1–9, [ ], −/=, G, Hold C, Tab, ⌘K, and ? all work. No shortcut fires while typing.
+- [ ] Front view matches the original exactly (compensation plus guarded composites), inside the rounded frame.
+- [ ] Portrait, square, landscape, and 2:1 panorama uploads keep their exact aspect ratio.
+- [ ] Dragging a Depth Rail dot moves its card live, and the selection syncs between the list, the rail, and the 3D view.
+- [ ] Outlines and labels never appear in exports or recordings.
+- [ ] ZIP, PSD (correct order and names), MP4 (including 4K UHD), GLB, and the single-file HTML embed all open correctly in their target tools.
+- [ ] The UI is crisp at 4K (vector-only UI, scaling rules above 2560px).
+- [ ] Opening five projects in a row doesn't grow GPU memory.
+- [ ] Every error shows a toast with a next action. Cancel keeps the finished layers.
+- [ ] Visible focus, aria-labels, AA contrast, and reduced motion are respected.
+
+When you finish, reply with: (1) what is implemented, (2) anything stubbed, and (3) how to test the AI pipeline with my own key.
