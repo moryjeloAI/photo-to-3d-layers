@@ -119,9 +119,15 @@ export interface OpticsSettings {
   hazeFalloff: number; // 0.5..3
   shadowStrength: number; // 0..1
   shadowSoftness: number; // 0..1
-  shadowDirX: number; // -1..1
-  shadowDirY: number; // -1..1
+  shadowDirX: number; // -1..1 key light position across the frame (left..right)
+  shadowDirY: number; // -1..1 key light position across the frame (bottom..top)
   reliefStrength: number; // 0..0.5
+  // Interactive scene lighting (optional so older saved projects still load)
+  lightEnabled?: boolean;
+  lightHeight?: number; // 0..1 how far in front of the stack the key light sits
+  lightIntensity?: number; // 0..2 how strongly layers are relit by the key light
+  rimStrength?: number; // 0..1.5 rim / edge light strength
+  lightColor?: string; // key + rim light color
 }
 
 export type MotionPresetId =

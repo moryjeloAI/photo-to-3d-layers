@@ -20,6 +20,7 @@ import {
   autoSpaceLayerDepths,
   clampDepth,
   sortLayersFrontToBack,
+  detectPanoramaRatio,
 } from '../utils/frostMath';
 
 const MAX_HISTORY = 100;
@@ -102,6 +103,8 @@ export interface StudioStore {
   updateBrandKit: (patch: Partial<BrandKit>) => void;
 
   setViewMode: (mode: ViewMode) => void;
+  /** One-click 360°: wraps the image into a panorama sphere, or back to a flat stack. */
+  toggle360: () => void;
   cycleGuides: () => void;
   setGuideMode: (mode: GuideMode) => void;
   setCompareHold: (active: boolean) => void;
@@ -592,7 +595,31 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
   updateBrandKit: (patch) =>
     set((state) => ({ brandKit: { ...state.brandKit, ...patch } })),
 
-  setViewMode: (mode) => set({ viewMode: mode }),
+  setViewMode: (mode) => {
+    const proj = get().project;
+    // A regular photo that was wrapped into 360° goes back to a flat stack
+    // when the user picks Front / Exploded / Orbit.
+    if (
+      mode !== 'panorama' &&
+      proj?.projection === 'equirectangular' &&
+      !detectPanoramaRatio(proj.width, proj.height)
+    ) {
+      get().updateScene({ projection: 'flat' });
+    }
+    set({ viewMode: mode });
+  },
+  toggle360: () => {
+    const state = get();
+    const proj = state.project;
+    if (!proj) return;
+    if (proj.projection !== 'equirectangular') {
+      state.updateScene({ projection: 'equirectangular' });
+    } else if (state.viewMode !== 'panorama') {
+      set({ viewMode: 'panorama' });
+    } else {
+      state.updateScene({ projection: 'flat' });
+    }
+  },
   cycleGuides: () =>
     set((state) => {
       const order: GuideMode[] = ['off', 'thirds', 'safe', 'grid'];
