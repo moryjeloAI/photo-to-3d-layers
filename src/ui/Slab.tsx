@@ -10,6 +10,7 @@ import { ComposeTab } from './tabs/ComposeTab';
 import { OpticsTab } from './tabs/OpticsTab';
 import { AILabTab } from './tabs/AILabTab';
 import { SettingsTab } from './tabs/SettingsTab';
+import { withApiKey } from '../ai/apiKey';
 import { runDecompositionPipeline } from '../ai/pipeline';
 import type { PendingUpload } from '../types/frost';
 
@@ -176,7 +177,7 @@ export function Slab({ onTriggerFilePicker }: { onTriggerFilePicker: () => void 
 
             <button
               type="button"
-              onClick={() => startDecomposition(pendingUpload)}
+              onClick={() => withApiKey(() => startDecomposition(pendingUpload))}
               style={{ background: 'var(--primary-bg)', color: 'var(--primary-fg)' }}
               className="flex w-full items-center justify-center gap-2 rounded-full py-2.5 text-[13px] font-semibold shadow-lg transition-transform active:scale-95"
             >
@@ -240,7 +241,7 @@ export function Slab({ onTriggerFilePicker }: { onTriggerFilePicker: () => void 
                   {lastUploadRef.current && (
                     <button
                       type="button"
-                      onClick={() => startDecomposition(lastUploadRef.current)}
+                      onClick={() => withApiKey(() => startDecomposition(lastUploadRef.current))}
                       style={{ background: 'var(--primary-bg)', color: 'var(--primary-fg)' }}
                       className="flex-1 rounded-full py-1.5 text-[11.5px] font-semibold"
                     >

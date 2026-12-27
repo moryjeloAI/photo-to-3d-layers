@@ -1,5 +1,12 @@
 import { fetchAiWithRetry } from './errors';
+import { aiHeaders } from './apiKey';
 import { getModelDisplayName } from './models';
+import {
+  alphaCoverage,
+  classifyNativeLayers,
+  matchLayersToSpecs,
+  type LayerSample,
+} from './nativeLayers';
 import { useStudioStore } from '../state/store';
 import type { Layer, LayerRole, PendingUpload, ProcessingStep, Project } from '../types/frost';
 import {
@@ -204,6 +211,55 @@ export async function compositeVisibleLayers(
   return c.toDataURL('image/png');
 }
 
+const SAMPLE_WIDTH = 160;
+/** Alpha at or below this is a stray speck from the model, not part of an object. */
+const SPECK_ALPHA = 24;
+
+function loadImageElement(src: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const el = new Image();
+    el.onload = () => resolve(el);
+    el.onerror = () => reject(new Error('The AI returned an image that could not be read.'));
+    el.src = src;
+  });
+}
+
+function drawToCanvas(img: HTMLImageElement, width: number, height: number) {
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true })!;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(img, 0, 0, width, height);
+  return { canvas, ctx };
+}
+
+async function sampleImage(src: string, w: number, h: number): Promise<LayerSample> {
+  const { ctx } = drawToCanvas(await loadImageElement(src), w, h);
+  return { data: ctx.getImageData(0, 0, w, h).data, w, h };
+}
+
+/**
+ * Model output comes back at its own size and often as JPEG. Exports promise PNGs
+ * that match the photo's canvas, so every layer is redrawn to that before use.
+ */
+async function toCanvasSizedPng(
+  src: string,
+  width: number,
+  height: number,
+  removeSpecks = false
+): Promise<string> {
+  const { canvas, ctx } = drawToCanvas(await loadImageElement(src), width, height);
+  if (removeSpecks) {
+    const img = ctx.getImageData(0, 0, width, height);
+    for (let p = 3; p < img.data.length; p += 4) {
+      if (img.data[p] <= SPECK_ALPHA) img.data[p] = 0;
+    }
+    ctx.putImageData(img, 0, 0);
+  }
+  return canvas.toDataURL('image/png');
+}
+
 async function tryNativeDecompose(
   payload: Record<string, unknown>,
   signal: AbortSignal
@@ -211,7 +267,7 @@ async function tryNativeDecompose(
   try {
     const res = await fetch('/api/ai/decompose', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: aiHeaders(),
       body: JSON.stringify(payload),
       signal,
     });
@@ -401,57 +457,94 @@ export async function runDecompositionPipeline(
           layerCount: pending.layerCount,
           isEquirectangular: detectedPano,
           focusHint: pending.focusHint,
+          foregroundLabels: fgSpecs.map((s) => s.segmentLabel || s.name).reverse(),
+          imageSize:
+            pending.quality === 'studio' && Math.max(pending.width, pending.height) > 1400
+              ? '2K'
+              : '1K',
         },
         signal
       );
 
-      if (nativeRes && nativeRes.layerDataUrls.length >= 2) {
-        if (nativeRes.modelUsed) modelUsed = getModelDisplayName(nativeRes.modelUsed);
-        const bgDataUrl = nativeRes.layerDataUrls[0];
-        // Remaining outputs were requested back-to-front (midground -> nearest foreground), reverse to front-to-back
-        const fgDataUrls = nativeRes.layerDataUrls.slice(1).reverse();
-
-        updateStep('mattes', { status: 'done', progress: `${fgDataUrls.length}/${fgDataUrls.length}` });
-        updateStep('plates', { status: 'done', progress: '1/1' });
-        updateStep('stack', { status: 'active' });
-
-        const built: Layer[] = [];
-        const fgTotal = fgDataUrls.length;
-        for (let i = 0; i < fgTotal; i++) {
-          const spec = fgSpecs[i];
-          const computedDepth =
-            spec && typeof spec.depth === 'number'
-              ? spec.depth
-              : fgTotal === 1
-                ? 0.85
-                : Number((1.0 - (i / (fgTotal - 1)) * 0.72).toFixed(2));
-          const url = fgDataUrls[i];
-          const layer = createDefaultLayer({
-            id: spec?.id || `layer-${i + 1}`,
-            name: spec?.name || (i === 0 ? 'Foreground Subject' : `Layer ${i + 1}`),
-            role: spec?.role || (i === 0 ? 'foreground' : 'midground'),
-            depth: computedDepth,
-            sourceDataUrl: url,
-            scale: 1.0,
-            byteSize: Math.round((url.length * 3) / 4),
-          });
-          layer.segmentLabel = spec?.segmentLabel;
-          built.push(layer);
-        }
-
-        built.push(
-          createDefaultLayer({
-            id: bgSpec.id || 'layer-bg',
-            name: bgSpec.name || 'Background',
-            role: 'background',
-            depth: 0,
-            sourceDataUrl: bgDataUrl,
-            scale: 1.0,
-            byteSize: Math.round((bgDataUrl.length * 3) / 4),
-          })
+      if (nativeRes) {
+        const sampleH = Math.max(1, Math.round((SAMPLE_WIDTH * pending.height) / pending.width));
+        const [originalSample, ...samples] = await Promise.all(
+          [pending.dataUrl, ...nativeRes.layerDataUrls].map((url) =>
+            sampleImage(url, SAMPLE_WIDTH, sampleH)
+          )
         );
-        assembledLayers = built;
-        useStudioStore.getState().setProcessing({ totalExpected: built.length });
+        const split = classifyNativeLayers(samples, originalSample);
+
+        if (split) {
+          if (nativeRes.modelUsed) modelUsed = getModelDisplayName(nativeRes.modelUsed);
+          const fgTotal = split.foregroundIndices.length;
+          updateStep('mattes', { status: 'done', progress: `${fgTotal}/${fgTotal}` });
+          updateStep('plates', { status: 'active', progress: '0/1' });
+
+          let bgUrl = nativeRes.layerDataUrls[split.backgroundIndex];
+          if (split.needsCleanPlate) {
+            // The model kept the objects in the background, so they would show twice.
+            apiCalls++;
+            const res = await fetchAiWithRetry<{ plateDataUrl: string }>(
+              '/api/ai/clean-plate',
+              {
+                imageBase64: aiInput,
+                removeLabels: fgSpecs.map((s) => s.segmentLabel || s.name).join(', '),
+                width: pending.width,
+                height: pending.height,
+                modelOverride,
+              },
+              { signal }
+            );
+            bgUrl = res.plateDataUrl;
+          }
+          updateStep('plates', { status: 'done', progress: '1/1' });
+          updateStep('stack', { status: 'active' });
+
+          const specIndex = matchLayersToSpecs(
+            split.foregroundIndices.map((i) => alphaCoverage(samples[i]).box),
+            fgSpecs.map((s) => s.box_2d)
+          );
+          const built: Layer[] = [];
+          for (let i = 0; i < fgTotal; i++) {
+            if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+            const spec = fgSpecs[specIndex[i]];
+            const url = await toCanvasSizedPng(
+              nativeRes.layerDataUrls[split.foregroundIndices[i]],
+              pending.width,
+              pending.height,
+              true
+            );
+            const layer = createDefaultLayer({
+              id: spec?.id || `layer-extra-${i + 1}`,
+              name: spec?.name || `Layer ${i + 1}`,
+              role: spec?.role || 'midground',
+              // Extra layers beyond the analysis go behind the named ones, back to front.
+              depth: spec?.depth ?? Number((0.05 + (i / fgTotal) * 0.1).toFixed(2)),
+              sourceDataUrl: url,
+              scale: 1.0,
+              byteSize: Math.round((url.length * 3) / 4),
+            });
+            layer.segmentLabel = spec?.segmentLabel;
+            built.push(layer);
+          }
+          built.sort((a, b) => b.depth - a.depth);
+
+          const bgDataUrl = await toCanvasSizedPng(bgUrl, pending.width, pending.height);
+          built.push(
+            createDefaultLayer({
+              id: bgSpec.id || 'layer-bg',
+              name: bgSpec.name || 'Background',
+              role: 'background',
+              depth: 0,
+              sourceDataUrl: bgDataUrl,
+              scale: 1.0,
+              byteSize: Math.round((bgDataUrl.length * 3) / 4),
+            })
+          );
+          assembledLayers = built;
+          useStudioStore.getState().setProcessing({ totalExpected: built.length });
+        }
       }
     }
 
@@ -567,7 +660,11 @@ export async function runDecompositionPipeline(
         useStudioStore.getState().setProcessing({ revealedCount: built.length });
       }
 
-      const finalBgPlate = cleanPlates[cleanPlates.length - 1] || pending.dataUrl;
+      const finalBgPlate = await toCanvasSizedPng(
+        cleanPlates[cleanPlates.length - 1] || pending.dataUrl,
+        pending.width,
+        pending.height
+      );
       built.push(
         createDefaultLayer({
           id: bgSpec.id || `layer-bg`,

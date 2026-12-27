@@ -39,6 +39,7 @@ export function useHotkeys(handlers: {
           store.setPresentMode(false);
           return;
         }
+        if (store.apiKeyModalOpen) store.closeApiKeyModal();
         if (store.commandPaletteOpen) store.setCommandPaletteOpen(false);
         if (store.shortcutSheetOpen) store.setShortcutSheetOpen(false);
         if (store.uploadModalOpen) store.setUploadModalOpen(false);

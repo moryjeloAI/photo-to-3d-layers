@@ -22,6 +22,8 @@ const PORT = Number(process.env.PORT || 3000);
 
 const IMAGE_MODEL_CANDIDATES = [
   'gemini-nano-banana-3',
+  'gemini-nano-banana-2.1',
+  'gemini-3.1-flash-image',
   'gemini-3.1-flash-lite-image',
   'gemini-3-pro-image',
 ];
@@ -68,13 +70,22 @@ function stripDataUrlPrefix(input: string): { base64: string; mimeType: string }
   return { mimeType: 'image/png', base64: input };
 }
 
-function getClients() {
-  const apiKey = process.env.GEMINI_API_KEY;
+/** The key from the environment, ignoring the placeholder in .env.example. */
+function getServerKey(): string {
+  const key = (process.env.GEMINI_API_KEY ?? '').trim();
+  return key === 'MY_GEMINI_API_KEY' ? '' : key;
+}
+
+/** A key entered in the app wins over the server's own key. It is never stored or logged. */
+function resolveApiKey(req: express.Request): string {
+  return (req.get('x-gemini-api-key') ?? '').trim() || getServerKey();
+}
+
+function getClients(req: express.Request) {
+  const apiKey = resolveApiKey(req);
   if (!apiKey) {
     throw Object.assign(
-      new Error(
-        'GEMINI_API_KEY is not configured. Select a billing-enabled Gemini API key in Settings > Secrets.'
-      ),
+      new Error('API key not configured. Add a billing-enabled Gemini API key in Settings.'),
       { status: 400 }
     );
   }
@@ -100,7 +111,7 @@ function isAuthOrKeyError(err: unknown): boolean {
   const anyErr = err as { status?: number; statusCode?: number; message?: string };
   const status = anyErr.status ?? anyErr.statusCode;
   const msg = String(anyErr.message ?? '');
-  return status === 401 || status === 403 || /API_KEY_INVALID|PERMISSION_DENIED/i.test(msg);
+  return status === 401 || status === 403 || /API_KEY_INVALID|API key not valid|PERMISSION_DENIED/i.test(msg);
 }
 
 async function withModelFallback<T>(
@@ -140,21 +151,23 @@ function buildImageRequestConfig(
     imageSize?: string;
   }
 ) {
-  if (model === 'gemini-3.1-flash-lite-image') {
-    const imageConfig: Record<string, unknown> = {};
-    if (opts.aspectRatio) imageConfig.aspectRatio = opts.aspectRatio;
-    if (opts.task) imageConfig.task = opts.task;
-    return { imageConfig };
-  }
-
+  // Options a model does not support make the request fail, so each one is only
+  // sent to the models documented to accept it.
+  const isNanoBanana3 = model === 'gemini-nano-banana-3';
   const imageConfig: Record<string, unknown> = {};
   if (opts.aspectRatio) imageConfig.aspectRatio = opts.aspectRatio;
-  if (opts.imageSize) imageConfig.imageSize = opts.imageSize;
-  if (opts.background !== undefined) imageConfig.background = opts.background;
-  if (opts.task !== undefined) imageConfig.task = opts.task;
+  // Nano Banana 2 Lite only renders at 1K.
+  if (opts.imageSize && model !== 'gemini-3.1-flash-lite-image') imageConfig.imageSize = opts.imageSize;
+  if (isNanoBanana3 && opts.background !== undefined) imageConfig.background = opts.background;
+  if (isNanoBanana3 && opts.task !== undefined) imageConfig.task = opts.task;
 
   const config: Record<string, unknown> = { imageConfig };
-  if (opts.thinkingLevel !== undefined && opts.task !== ImageTask.UPSCALE) {
+  const supportsThinkingLevel = isNanoBanana3 || model === 'gemini-nano-banana-2.1';
+  if (
+    supportsThinkingLevel &&
+    opts.thinkingLevel !== undefined &&
+    opts.task !== ImageTask.UPSCALE
+  ) {
     config.thinkingConfig = { thinkingLevel: opts.thinkingLevel };
   }
   return config;
@@ -274,12 +287,17 @@ async function startServer() {
   const app = express();
   app.use(express.json({ limit: '64mb' }));
 
-  app.get('/api/health', async (_req, res) => {
-    const hasServerKey = Boolean(process.env.GEMINI_API_KEY);
-    let available = cachedAvailableImageModels ?? [...IMAGE_MODEL_CANDIDATES];
-    if (hasServerKey && !cachedAvailableImageModels) {
+  app.get('/api/health', async (req, res) => {
+    const hasServerKey = Boolean(getServerKey());
+    const apiKey = resolveApiKey(req);
+    const usesServerKey = apiKey === getServerKey();
+    const cached = usesServerKey ? cachedAvailableImageModels : null;
+    let available = cached ?? [...IMAGE_MODEL_CANDIDATES];
+    let keyValid: boolean | null = cached ? true : null;
+    let keyError: string | undefined;
+    if (apiKey && !cached) {
       try {
-        const { imageBetaAi } = getClients();
+        const { imageBetaAi } = getClients(req);
         const pager = await imageBetaAi.models.list();
         const foundNames = new Set<string>();
         for await (const m of pager) {
@@ -291,14 +309,23 @@ async function startServer() {
         if (matched.length > 0) {
           available = matched;
         }
-        cachedAvailableImageModels = available;
-      } catch {
+        if (usesServerKey) cachedAvailableImageModels = available;
+        keyValid = true;
+      } catch (err) {
         // Keep candidate defaults if list fails
+        keyValid = false;
+        const { status } = formatApiError(err);
+        keyError =
+          status >= 400 && status < 500 && status !== 429
+            ? 'Google did not accept this key. Check that it is complete and allowed to use the Gemini API.'
+            : 'Could not reach Google to check this key. Try again in a moment.';
       }
     }
     res.json({
       ok: true,
       hasServerKey,
+      keyValid,
+      keyError,
       availableModels: available,
       activeModel: available[0] ?? 'gemini-nano-banana-3',
     });
@@ -321,12 +348,12 @@ async function startServer() {
 
       const clean = stripDataUrlPrefix(imageBase64);
       const imageMime = mimeType || clean.mimeType;
-      const { textAi } = getClients();
+      const { textAi } = getClients(req);
 
       const countInstruction =
         layerCount === 'auto' ? '4 to 6' : String(Math.max(3, Math.min(6, Number(layerCount) || 5)));
 
-      const prompt = `You are a VFX compositing supervisor preparing a 2.5D parallax shot. Split this image into ${countInstruction} depth layers. Order them front-to-back. The last layer is always 'Background' (sky and the farthest scenery) with role 'background' and depth 0.0. Group objects that sit at the same distance or touch each other. Every pixel must belong to exactly one layer. Give depth 1.0 to the nearest foreground layer and 0.0 to the background, spaced by true perceived distance.${focusHint ? ` Isolate "${String(focusHint).trim()}" as its own layer with very precise boundaries.` : ''}${isEquirectangular ? ' This is a 360° equirectangular panorama; the left and right edges are continuous.' : ''} Return only JSON matching the schema.`;
+      const prompt = `You are a VFX compositing supervisor preparing a 2.5D parallax shot. Split this image into ${countInstruction} depth layers. Order them front-to-back. The last layer is always 'Background' (sky and the farthest scenery) with role 'background' and depth 0.0. Group objects that sit at the same distance or touch each other. Every pixel must belong to exactly one layer. Give box_2d as [ymin, xmin, ymax, xmax] normalized to 0-1000 around each layer's visible pixels. Give depth 1.0 to the nearest foreground layer and 0.0 to the background, spaced by true perceived distance.${focusHint ? ` Isolate "${String(focusHint).trim()}" as its own layer with very precise boundaries.` : ''}${isEquirectangular ? ' This is a 360° equirectangular panorama; the left and right edges are continuous.' : ''} Return only JSON matching the schema.`;
 
       const { result: parsedPlan, modelUsed } = await withModelFallback(
         VISION_MODEL_CANDIDATES,
@@ -398,6 +425,8 @@ async function startServer() {
         layerCount = 'auto',
         isEquirectangular = false,
         focusHint = '',
+        foregroundLabels = [],
+        imageSize = '1K',
       } = req.body ?? {};
 
       if (!imageBase64 || typeof imageBase64 !== 'string') {
@@ -408,12 +437,19 @@ async function startServer() {
       const clean = stripDataUrlPrefix(imageBase64);
       const imageMime = mimeType || clean.mimeType;
       const aspectRatio = findClosestAspectRatio(Number(width), Number(height));
-      const { imageBetaAi } = getClients();
+      const { imageBetaAi } = getClients(req);
 
       const countInstruction =
         layerCount === 'auto' ? '4 to 6' : String(Math.max(3, Math.min(6, Number(layerCount) || 5)));
 
-      const prompt = `Perform pixel-aligned layer decomposition on this image into ${countInstruction} full-canvas layers at exact original framing. Return the layers as separate image outputs in exact back-to-front order: first output the clean inpainted background plate with all foreground subjects removed, followed by each isolated foreground layer on a transparent alpha background ordered from farthest midground to nearest foreground.${focusHint ? ` Prioritize keeping "${String(focusHint).trim()}" cleanly separated.` : ''}${isEquirectangular ? ' Keep 360° equirectangular left/right edges seamless.' : ''}`;
+      // Name the layers found by the analysis so both steps describe the same split.
+      const labels = Array.isArray(foregroundLabels) ? foregroundLabels.map(String) : [];
+      const labelInstruction =
+        labels.length > 0
+          ? ` The foreground layers, from farthest to nearest, are: ${labels.map((l, i) => `${i + 1}) ${l}`).join('; ')}.`
+          : '';
+
+      const prompt = `Perform pixel-aligned layer decomposition on this image into ${labels.length > 0 ? labels.length + 1 : countInstruction} full-canvas layers at exact original framing. Return the layers as separate image outputs in exact back-to-front order: first output the clean inpainted background plate with all foreground subjects removed, followed by each isolated foreground layer on a transparent alpha background ordered from farthest midground to nearest foreground.${labelInstruction}${focusHint ? ` Prioritize keeping "${String(focusHint).trim()}" cleanly separated.` : ''}${isEquirectangular ? ' Keep 360° equirectangular left/right edges seamless.' : ''}`;
 
       const { result: layerDataUrls, modelUsed } = await withModelFallback(
         ['gemini-nano-banana-3'],
@@ -431,7 +467,7 @@ async function startServer() {
               thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH },
               imageConfig: {
                 aspectRatio,
-                imageSize: '1K',
+                imageSize: imageSize === '2K' ? '2K' : '1K',
               },
             },
           });
@@ -471,7 +507,7 @@ async function startServer() {
       const clean = stripDataUrlPrefix(imageBase64);
       const imageMime = mimeType || clean.mimeType;
       const aspectRatio = findClosestAspectRatio(Number(width), Number(height));
-      const { imageBetaAi } = getClients();
+      const { imageBetaAi } = getClients(req);
 
       const { result: maskDataUrl, modelUsed } = await withModelFallback(
         IMAGE_MODEL_CANDIDATES,
@@ -529,7 +565,7 @@ async function startServer() {
       const clean = stripDataUrlPrefix(imageBase64);
       const imageMime = mimeType || clean.mimeType;
       const aspectRatio = findClosestAspectRatio(Number(width), Number(height));
-      const { imageBetaAi } = getClients();
+      const { imageBetaAi } = getClients(req);
 
       const { result: plateDataUrl, modelUsed } = await withModelFallback(
         IMAGE_MODEL_CANDIDATES,
@@ -578,7 +614,7 @@ async function startServer() {
       const clean = stripDataUrlPrefix(imageBase64);
       const imageMime = mimeType || clean.mimeType;
       const aspectRatio = findClosestAspectRatio(Number(width), Number(height));
-      const { imageBetaAi } = getClients();
+      const { imageBetaAi } = getClients(req);
 
       const [depthWrap, normalWrap] = await Promise.all([
         withModelFallback(IMAGE_MODEL_CANDIDATES, modelOverride, async (model) => {
@@ -660,7 +696,7 @@ async function startServer() {
       const cleanLayer = stripDataUrlPrefix(layerBase64);
       const cleanMask = stripDataUrlPrefix(maskBase64);
       const aspectRatio = findClosestAspectRatio(Number(width), Number(height));
-      const { imageBetaAi } = getClients();
+      const { imageBetaAi } = getClients(req);
 
       const { result: editedDataUrl, modelUsed } = await withModelFallback(
         IMAGE_MODEL_CANDIDATES,
@@ -712,21 +748,22 @@ async function startServer() {
   // AI Lab: Upscale 2K / 4K
   app.post('/api/ai/upscale', async (req, res) => {
     try {
-      const { images, targetSize = '2K', modelOverride } = req.body ?? {};
+      const { images, targetSize = '2K' } = req.body ?? {};
       if (!Array.isArray(images) || images.length === 0) {
         res.status(400).json({ error: 'At least one layer image is required for upscaling.' });
         return;
       }
       const imageSize = targetSize === '4K' ? '4K' : '2K';
-      const { imageBetaAi } = getClients();
+      const { imageBetaAi } = getClients(req);
 
       let used = 'gemini-nano-banana-3';
       const results = await Promise.all(
         images.map(async (item: { id: string; base64: string; mimeType?: string }) => {
           const clean = stripDataUrlPrefix(item.base64);
           const { result: dataUrl, modelUsed } = await withModelFallback(
-            IMAGE_MODEL_CANDIDATES,
-            modelOverride,
+            // Only Nano Banana 3 has the upscale task.
+            ['gemini-nano-banana-3'],
+            undefined,
             async (model) => {
               const resp = await imageBetaAi.models.generateContent({
                 model,
@@ -776,7 +813,7 @@ async function startServer() {
         return;
       }
       const clean = stripDataUrlPrefix(imageBase64);
-      const { imageBetaAi } = getClients();
+      const { imageBetaAi } = getClients(req);
 
       const { result: dataUrl, modelUsed } = await withModelFallback(
         IMAGE_MODEL_CANDIDATES,
@@ -819,7 +856,7 @@ async function startServer() {
       }
       const clean = stripDataUrlPrefix(imageBase64);
       const aspectRatio = findClosestAspectRatio(Number(width), Number(height));
-      const { imageBetaAi } = getClients();
+      const { imageBetaAi } = getClients(req);
 
       const { result: dataUrl, modelUsed } = await withModelFallback(
         IMAGE_MODEL_CANDIDATES,
@@ -864,7 +901,7 @@ async function startServer() {
       }
       const clean = stripDataUrlPrefix(referenceBase64);
       const aspectRatio = findClosestAspectRatio(Number(width), Number(height));
-      const { imageBetaAi } = getClients();
+      const { imageBetaAi } = getClients(req);
 
       const { result: dataUrl, modelUsed } = await withModelFallback(
         IMAGE_MODEL_CANDIDATES,
@@ -909,7 +946,7 @@ async function startServer() {
         return;
       }
       const clean = stripDataUrlPrefix(imageBase64);
-      const { textAi } = getClients();
+      const { textAi } = getClients(req);
 
       const { result: resp } = await withModelFallback(VISION_MODEL_CANDIDATES, undefined, (model) =>
         textAi.models.generateContent({
@@ -960,7 +997,7 @@ async function startServer() {
 
       const clean = stripDataUrlPrefix(imageBase64);
       const imageMime = mimeType || clean.mimeType;
-      const { textAi } = getClients();
+      const { textAi } = getClients(req);
 
       const prompt = `Analyze the non-transparent foreground subject(s) in this isolated layer named "${String(layerName).trim()}". Ignore empty/transparent background space. Detect and list each distinct body part, clothing piece, outfit section, or structural component separately (for example, for characters or creatures: head/ears, outfit/coat/sweater, scarf/collar, arms/hands, legs/boots, and held props; if multiple characters exist in this layer, prefix part names cleanly such as "Pink Creature — Head", "Pink Creature — Outfit", "Pink Creature — Arms", "Pink Creature — Legs"). For each part return tight normalized bounding box coordinates box_2d as [ymin, xmin, ymax, xmax] integers from 0 to 1000, the dominant visible sRGB hex color #RRGGBB of that part, a short category (head, body, outfit, arms, legs, accessory, prop, surface), and a concise description. Return 3 to 12 parts ordered by visual prominence. Return JSON only.`;
 
@@ -1073,7 +1110,7 @@ async function startServer() {
 
       const cleanLayer = stripDataUrlPrefix(layerBase64);
       const aspectRatio = findClosestAspectRatio(Number(width), Number(height));
-      const { imageBetaAi } = getClients();
+      const { imageBetaAi } = getClients(req);
 
       const partsPayload: Array<Record<string, unknown>> = [
         {
@@ -1143,7 +1180,9 @@ async function startServer() {
         '.playwright-cli',
         '.vite',
       ]);
-      const excludedFiles = new Set(['.env', '.env.local', 'server.js']);
+      const excludedFiles = new Set(['server.js']);
+      // Never package .env, .env.production, etc.: they hold keys.
+      const isEnvFile = (name: string) => name.startsWith('.env') && name !== '.env.example';
 
       const addDirToZip = (dirPath: string, relBase: string) => {
         const entries = fs.readdirSync(dirPath, { withFileTypes: true });
@@ -1155,7 +1194,7 @@ async function startServer() {
           if (entry.isDirectory()) {
             addDirToZip(fullPath, relPath);
           } else if (entry.isFile()) {
-            if (excludedFiles.has(entry.name) || entry.name.endsWith('.zip')) continue;
+            if (excludedFiles.has(entry.name) || isEnvFile(entry.name) || entry.name.endsWith('.zip')) continue;
             zip.file(relPath, fs.readFileSync(fullPath));
           }
         }
