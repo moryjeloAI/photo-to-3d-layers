@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Trash2 } from 'lucide-react';
 import { useStudioStore } from '../../state/store';
+import { getUserApiKey } from '../../ai/apiKey';
 import { IMAGE_MODEL_CANDIDATES, getModelDisplayName } from '../../ai/models';
 import { clearProjectCache, estimateStorageUsage } from '../../persist/db';
 import { formatBytesCompact } from '../../utils/frostMath';
@@ -10,6 +11,9 @@ export function SettingsTab() {
   const settings = useStudioStore((s) => s.settings);
   const updateSettings = useStudioStore((s) => s.updateSettings);
   const hasServerKey = useStudioStore((s) => s.hasServerKey);
+  const hasAiKey = useStudioStore((s) => s.hasAiKey);
+  const openApiKeyModal = useStudioStore((s) => s.openApiKeyModal);
+  const hasUserKey = hasAiKey && Boolean(getUserApiKey());
   const availableModels = useStudioStore((s) => s.availableModels);
   const resetCoachAndTips = useStudioStore((s) => s.resetCoachAndTips);
   const addToast = useStudioStore((s) => s.addToast);
@@ -38,22 +42,28 @@ export function SettingsTab() {
           <h3 className="text-[12.5px] font-medium text-[var(--text-2)]">Nano Banana Model</h3>
           <div className="glass-inner rounded-[14px] p-3 text-[12px]">
             <div className="flex items-center justify-between">
-              <span className="text-[var(--text-2)]">Server key status</span>
+              <span className="text-[var(--text-2)]">Gemini API key</span>
               <span
                 className="font-mono-num flex items-center gap-1.5 font-medium"
-                style={{ color: hasServerKey ? 'var(--ok)' : 'var(--warn)' }}
+                style={{ color: hasAiKey ? 'var(--ok)' : 'var(--warn)' }}
               >
                 <span
                   className="h-2 w-2 rounded-full"
-                  style={{ backgroundColor: hasServerKey ? 'var(--ok)' : 'var(--warn)' }}
+                  style={{ backgroundColor: hasAiKey ? 'var(--ok)' : 'var(--warn)' }}
                 />
-                {hasServerKey ? 'Connected' : 'Missing Secret'}
+                {hasUserKey ? 'Saved in this browser' : hasServerKey ? 'Set on the server' : 'Not set'}
               </span>
             </div>
             <p className="mt-1.5 text-[11px] leading-relaxed text-[var(--text-3)]">
-              API requests run securely via the server proxy using the billing-enabled key
-              configured in AI Studio Secrets.
+              Needed to split your own photos. Samples and exports work without it.
             </p>
+            <button
+              type="button"
+              onClick={() => openApiKeyModal()}
+              className="mt-2.5 w-full rounded-[10px] border border-[var(--stroke)] bg-[var(--glass-in)] py-1.5 text-[12px] font-medium text-[var(--text)] hover:bg-[var(--glass-2)]"
+            >
+              {hasUserKey ? 'Change or remove key' : 'Add your own key'}
+            </button>
             <div className="mt-3">
               <label className="mb-1 block text-[11px] text-[var(--text-3)]">
                 Preferred image model

@@ -16,12 +16,13 @@ import { EmbedBuilder } from './ui/EmbedBuilder';
 import { MaskBrushModal } from './ui/MaskBrushModal';
 import { LayerPartsModal } from './ui/LayerPartsModal';
 import { FidelityDiffModal } from './ui/FidelityDiffModal';
+import { ApiKeyModal } from './ui/ApiKeyModal';
 import { Toasts } from './ui/Toasts';
 import { CoachMarks } from './ui/CoachMarks';
 import { useHotkeys } from './hooks/useHotkeys';
 import { buildLastLetterWideSample } from './samples/lastLetterWide';
 import { fileToPendingUpload } from './ai/pipeline';
-import { getModelDisplayName } from './ai/models';
+import { refreshAiStatus } from './ai/apiKey';
 import { exportLayersZip } from './export/zip';
 import { isRecordingActive, startMotionRecording, stopMotionRecording } from './export/recordController';
 import { importLxsProject } from './export/lxs';
@@ -36,7 +37,6 @@ export default function App() {
   const setPresentMode = useStudioStore((s) => s.setPresentMode);
   const loadProject = useStudioStore((s) => s.loadProject);
   const setPendingUpload = useStudioStore((s) => s.setPendingUpload);
-  const setServerHealth = useStudioStore((s) => s.setServerHealth);
   const setSaveState = useStudioStore((s) => s.setSaveState);
   const addToast = useStudioStore((s) => s.addToast);
   const addLayer = useStudioStore((s) => s.addLayer);
@@ -60,21 +60,10 @@ export default function App() {
       if (kit) updateBrandKit(kit);
     });
 
-    void fetch('/api/health')
-      .then((r) => r.json())
-      .then((data) => {
-        if (data?.ok) {
-          setServerHealth(
-            Boolean(data.hasServerKey),
-            data.availableModels ?? ['gemini-nano-banana-3'],
-            getModelDisplayName(data.activeModel ?? 'gemini-nano-banana-3')
-          );
-        }
-      })
-      .catch(() => {
-        // Offline / local dev fallback
-      });
-  }, [loadProject, setServerHealth, updateBrandKit]);
+    void refreshAiStatus().catch(() => {
+      // Server unreachable: samples and exports still work
+    });
+  }, [loadProject, updateBrandKit]);
 
   // Debounced 1.5s IndexedDB autosave
   useEffect(() => {
@@ -315,6 +304,7 @@ export default function App() {
         <MaskBrushModal />
         <LayerPartsModal />
         <FidelityDiffModal />
+        <ApiKeyModal />
         <CoachMarks />
         <Toasts />
       </div>

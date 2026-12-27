@@ -73,11 +73,18 @@ export interface StudioStore {
   toasts: ToastItem[];
   recentCommandIds: string[];
   hasServerKey: boolean;
+  /** True when AI requests have a key, from the server or from this browser. */
+  hasAiKey: boolean;
   availableModels: string[];
   activeModel: string;
 
   // Actions
-  setServerHealth: (hasKey: boolean, models: string[], active: string) => void;
+  setAiStatus: (hasServerKey: boolean, hasUserKey: boolean, models: string[], active: string) => void;
+  apiKeyModalOpen: boolean;
+  /** Runs once after a key is saved, so the action that needed it continues. */
+  apiKeyResume: (() => void) | null;
+  openApiKeyModal: (resume?: () => void) => void;
+  closeApiKeyModal: () => void;
   loadProject: (project: Project, pushHistory?: boolean) => void;
   closeProjectToEmpty: () => void;
   updateProjectMeta: (patch: Partial<Project>, recordHistory?: boolean) => void;
@@ -258,12 +265,22 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
   showTipCard: loadShowTip(),
   toasts: [],
   recentCommandIds: [],
-  hasServerKey: true,
+  hasServerKey: false,
+  hasAiKey: true, // assumed until the health check answers
+  apiKeyModalOpen: false,
+  apiKeyResume: null,
   availableModels: ['gemini-nano-banana-3'],
   activeModel: 'Nano Banana 3',
 
-  setServerHealth: (hasKey, models, active) =>
-    set({ hasServerKey: hasKey, availableModels: models, activeModel: active }),
+  setAiStatus: (hasServerKey, hasUserKey, models, active) =>
+    set({
+      hasServerKey,
+      hasAiKey: hasServerKey || hasUserKey,
+      availableModels: models,
+      activeModel: active,
+    }),
+  openApiKeyModal: (resume) => set({ apiKeyModalOpen: true, apiKeyResume: resume ?? null }),
+  closeApiKeyModal: () => set({ apiKeyModalOpen: false, apiKeyResume: null }),
 
   loadProject: (project, pushHistory = false) =>
     set((state) => {

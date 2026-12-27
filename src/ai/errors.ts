@@ -1,24 +1,30 @@
 import { useStudioStore } from '../state/store';
+import { aiHeaders } from './apiKey';
 
 export interface MappedAiError {
   status: number;
   message: string;
   detail?: string;
   actionLabel?: string;
-  actionType?: 'settings' | 'switchModel' | 'retry';
+  actionType?: 'apiKey' | 'switchModel' | 'retry';
   retryable: boolean;
 }
 
 export function mapAiError(status: number, rawMessage: string, activeModel = 'Nano Banana 3'): MappedAiError {
   const lower = rawMessage.toLowerCase();
 
-  if (status === 400 || lower.includes('api_key') || lower.includes('invalid key') || lower.includes('not configured')) {
+  if (
+    status === 401 ||
+    lower.includes('api_key') ||
+    lower.includes('api key') ||
+    lower.includes('not configured')
+  ) {
     return {
       status: 400,
       message: 'API key rejected or missing',
-      detail: 'Configure GEMINI_API_KEY in AI Studio Secrets.',
-      actionLabel: 'Open settings',
-      actionType: 'settings',
+      detail: 'Check your Gemini API key, then try again.',
+      actionLabel: 'Edit key',
+      actionType: 'apiKey',
       retryable: false,
     };
   }
@@ -84,6 +90,11 @@ export async function fetchAiWithRetry<T>(
   body: Record<string, unknown>,
   options?: { signal?: AbortSignal; activeModel?: string; onRetry?: () => void }
 ): Promise<T> {
+  if (!useStudioStore.getState().hasAiKey) {
+    useStudioStore.getState().openApiKeyModal();
+    throw new Error('Add a Gemini API key to use AI tools.');
+  }
+
   const maxAttempts = 4;
   let lastErr: Error | null = null;
 
@@ -96,7 +107,7 @@ export async function fetchAiWithRetry<T>(
     try {
       res = await fetch(url, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: aiHeaders(),
         body: JSON.stringify(body),
         signal: options?.signal,
       });
@@ -154,8 +165,8 @@ export async function fetchAiWithRetry<T>(
       detail: mapped.detail,
       actionLabel: mapped.actionLabel,
       onAction:
-        mapped.actionType === 'settings'
-          ? () => useStudioStore.getState().setActiveTab('settings')
+        mapped.actionType === 'apiKey'
+          ? () => useStudioStore.getState().openApiKeyModal()
           : mapped.actionType === 'switchModel'
             ? () => useStudioStore.getState().setActiveTab('settings')
             : mapped.actionType === 'retry'

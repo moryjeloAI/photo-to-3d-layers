@@ -12,7 +12,8 @@ import { startMotionRecording } from '../export/recordController';
 export function ActionsCapsule() {
   const project = useStudioStore((s) => s.project);
   const theme = useStudioStore((s) => s.settings.theme);
-  const hasServerKey = useStudioStore((s) => s.hasServerKey);
+  const hasAiKey = useStudioStore((s) => s.hasAiKey);
+  const openApiKeyModal = useStudioStore((s) => s.openApiKeyModal);
   const activeModel = useStudioStore((s) => s.activeModel);
   const updateSettings = useStudioStore((s) => s.updateSettings);
   const setCommandPaletteOpen = useStudioStore((s) => s.setCommandPaletteOpen);
@@ -71,21 +72,21 @@ export function ActionsCapsule() {
         <button
           type="button"
           title={
-            hasServerKey
+            hasAiKey
               ? `Active AI model: ${activeModel}. Click for model settings.`
-              : 'GEMINI_API_KEY missing in Secrets. Click for details.'
+              : 'Add a Gemini API key to split your own photos'
           }
-          onClick={() => setActiveTab('settings')}
+          onClick={() => (hasAiKey ? setActiveTab('settings') : openApiKeyModal())}
           className="frost-interactive hidden items-center gap-2 rounded-full px-2.5 py-1.5 text-[12.5px] font-medium whitespace-nowrap text-[var(--text)] md:flex"
         >
           <span
             className="h-2 w-2 rounded-full"
             style={{
-              backgroundColor: hasServerKey ? 'var(--ok)' : 'var(--warn)',
-              boxShadow: hasServerKey ? '0 0 8px var(--ok)' : '0 0 8px var(--warn)',
+              backgroundColor: hasAiKey ? 'var(--ok)' : 'var(--warn)',
+              boxShadow: hasAiKey ? '0 0 8px var(--ok)' : '0 0 8px var(--warn)',
             }}
           />
-          <span>{hasServerKey ? activeModel : 'Key needed'}</span>
+          <span>{hasAiKey ? activeModel : 'Add API key'}</span>
         </button>
 
         {/* Theme toggle */}
